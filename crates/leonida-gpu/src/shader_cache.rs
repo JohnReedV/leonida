@@ -49,6 +49,7 @@ const KEYED: &[&str] = &[
     "LEONIDA_WAVE_OWN_BITS",
     "LEONIDA_WAVE_LOCAL",
     "LEONIDA_UINT_IMAGES",
+    "LEONIDA_CODE_TABLE_CHUNKS",
     "LEONIDA_F16_NEAREST",
     "LEONIDA_FILTER_3D",
     "LEONIDA_HELPER_OWN",
@@ -69,6 +70,20 @@ const KEYED: &[&str] = &[
     // wave32 pixel and vertex programs per half wave (`emit/halves.rs`)
     "LEONIDA_PS_HALVES",
 ];
+
+fn append_switches(
+    bytes: &mut Vec<u8>,
+    value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    for name in KEYED {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'=');
+        if let Some(value) = value(name) {
+            bytes.extend_from_slice(value.as_encoded_bytes());
+        }
+        bytes.push(0);
+    }
+}
 
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
@@ -91,14 +106,7 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(leonida_shader::emit::group_sync());
-        for name in KEYED {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
+        append_switches(&mut bytes, |name| std::env::var_os(name));
         // So is whether pixel programs keep the console's early depth test
         // (`LEONIDA_EARLY_DEPTH=1`): only while it is on, so that the
         // translations cached without it are still served without it.
@@ -525,6 +533,23 @@ mod tests {
         ] {
             assert!(KEYED.contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn code_table_shape_is_part_of_the_translation_key() {
+        let fingerprint = |setting: Option<&str>| {
+            let mut bytes = b"same translator source and host".to_vec();
+            append_switches(&mut bytes, |name| {
+                if name == "LEONIDA_CODE_TABLE_CHUNKS" {
+                    setting.map(Into::into)
+                } else {
+                    None
+                }
+            });
+            blake3::hash(&bytes)
+        };
+        assert_ne!(fingerprint(None), fingerprint(Some("1")));
+        assert_ne!(fingerprint(Some("0")), fingerprint(Some("1")));
     }
 
     #[test]
