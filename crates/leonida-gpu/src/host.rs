@@ -1306,6 +1306,9 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The states of the host copies of title memory the list uses
+    /// (`LEONIDA_BUFFER_STATES`, [`BufferStates`]).
+    buffers: Mutex<BufferStates<ID3D12Resource>>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -4020,6 +4023,8 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod budget;
 use budget::Budget;
+mod buffer_states;
+pub(crate) use buffer_states::{BUFFER_COPY_DEST, BUFFER_READ, BUFFER_WRITE, BufferStates};
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
@@ -4444,6 +4449,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                buffers: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
@@ -6669,6 +6675,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.buffers_common();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6794,6 +6801,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.buffers_clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7261,6 +7269,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
+        barriers.extend(self.buffers_first());
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }

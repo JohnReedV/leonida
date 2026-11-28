@@ -217,6 +217,7 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
+        self.begin_command();
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
@@ -224,6 +225,7 @@ impl HostList {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
+                self.buffer_state(&from.buffer, BUFFER_READ);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
@@ -232,16 +234,21 @@ impl HostList {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
+                    self.buffer_state(&to.buffer, BUFFER_COPY_DEST);
+                    // SAFETY: as above.
+                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64) };
                 } else {
+                    self.buffer_state(&to.buffer, BUFFER_COPY_DEST);
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
+            (None, Some((from, offset, _))) => {
+                self.buffer_state(&to.buffer, BUFFER_COPY_DEST);
+                // SAFETY: as above.
+                unsafe { self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64) };
+            }
             (None, None) => return false,
         }
         unsafe { wait_for_all(host, &self.list) };
@@ -272,6 +279,8 @@ impl HostList {
         let from = shaders_own(src, len)?;
         let between = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
+        self.begin_command();
+        self.buffer_state(&from.buffer, BUFFER_READ);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
