@@ -34,11 +34,23 @@ GPU, resolution and scene are not applicable to these CPU memory tests.
 - All 17 xmem tests pass, including physical alias contents, unknown-page prefix
   behavior, retained section lifetime and 2,000 remaps with a protected reader.
 
-Windows CI on `041262b` passed the full workspace tests and both default and
+Windows CI on `041262b` and `76e4700` passed the full workspace tests and both default and
 all-feature Clippy with warnings denied. Local Windows-target Clippy also passed
 both configurations (BLAKE3 intrinsics selected for cross-compilation), and asset
 policy passed. Native Linux workspace tests do not compile on either unchanged
 main or this branch because Windows-only modules are not fully gated.
 
-A bounded before/after title check is in progress. No frame-rate gain or visual
-improvement is claimed from the synthetic tests.
+## Title-check limit
+
+A private-display baseline run on the RTX 5090 32 GB (driver 580.173.02), the CPU
+and memory above, Proton 11.0 and a 3840 x 2160 display, timed out at 360 seconds
+in loading, before the opening 3D scene. Its sampled windows never reached the
+500-draw world-frame threshold and reported no host physical-page mapping failure.
+This is not a frame-rate or visual-improvement measurement. The test used copied
+saves and caches, disabled networking, and a dedicated silent audio sink. Host
+focus and display-power settings were identical before and after.
+
+The six-minute loading observation does not link this synthetic bug to the earlier
+R-8 artifacts. Matched world-600/world-1000 gameplay captures and frame-time
+measurements are still required before enabling grouped alias mapping or claiming
+an in-game improvement. The PR records the accompanying candidate smoke check.
