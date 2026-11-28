@@ -81,6 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
+mod code_table;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
