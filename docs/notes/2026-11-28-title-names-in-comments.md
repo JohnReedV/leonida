@@ -36,8 +36,16 @@ needs a run before and after.
 A second look, on `main` after #136, now that #128 has brought in VIctory-NVIDIA's crates. Searched
 for quoted hex runs of 16 digits or more, bare 16-digit hex words, 16-digit `0x` literals and
 comparisons with 16-byte literals, then read each hit. Counts are occurrences; the values are left
-out on purpose. This list replaces the hash part of "What is left" above; the name part still holds.
+out on purpose. This list replaces "What is left" above, names included: #128 took the names out
+of most files named there (two of the files are gone, the others' comments were reworded).
 
+- **Name-shaped words**, found by the shape above (plus `MS_`, which finds no more): in code,
+  `leonida-game/src/sgd5.rs` (2; 5 if a lowercase letter may follow the underscore) and
+  `leonida-shader/src/emit/lower_tests.rs` (1, in a comment beside one of the hashes counted under
+  Tests below). The `sgd5.rs` ones name records its tests build themselves and look made up (a
+  guess); the one in `lower_tests.rs` looks like the title's. In docs, the same 3 as before:
+  `docs/fork-notes.md` (18), `docs/notes/2026-11-27-wave32-far-early-outs.md` (5) and the R-7 row
+  of `TODO.md` (2).
 - **Code that compares against them**, so each changes what a run does or prints:
   - `leonida-gpu/src/draw.rs`: `BAKE_PIXEL_SHADERS` (7) and `BAKE_GEOMETRY_SHADERS` (2), read by
     `is_bake_draw`, with the doc comment above `BAKE_GEOMETRY_SHADERS` repeating its two; the `CULL`
