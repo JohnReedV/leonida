@@ -52,7 +52,7 @@ Counted in the measured window unless said, runs 01, 02 and 03 in that order.
 - **Draws dropped:** about 90, 76 and 112 a frame without a host pipeline, and about 510, 480 and
   520 indirect ones. The log names ray tracing for almost all of them: hit shading without a BVH
   and the structure builder, both left out on purpose. Two a frame are the two shaders
-  `LEONIDA_LEAVE_OUT` skips in nvidia-swap. Pipelines still being made: none at the median, up to
+  `LEONIDA_LEAVE_OUT` skipped in these runs. Pipelines still being made: none at the median, up to
   6 (run 01) and 18 (run 03) a frame in the last lines.
 - **Shaders that do not translate:** one compute shader in each run, at the start, its dispatches
   dropped.
@@ -117,3 +117,23 @@ in a scratch `LOCALAPPDATA` so the player's own file was not touched:
   groups and 30 switches (8 live), every one named `LEONIDA_` and with values. The launcher's
   parser on `feat/game-settings-sync` (6f0988a, `src/switch_list.rs`) reads the same fields with
   the same types, so it keeps all 30. Checked by reading its code; the launcher was not run.
+
+## Program names and hashes go in a local profile
+
+The runs above had `LEONIDA_LEAVE_OUT` (two shaders) and the light stand-in's programs in
+`nvidia-swap`. Both name the title's programs, which the repository keeps out, so they are now
+set by the player in `gpu-profiles.local.json` beside `leonida.toml`, with the 16-digit hashes the
+log's "first bind" lines print:
+
+- `LEONIDA_LEAVE_OUT=<hash>,<hash>`: pipelines left out in every build.
+- `LEONIDA_LEAVE_OUT_NAMES=<name>,<name>`: the same by a name the program's container holds, 8
+  characters or more. This replaces the built-in skip of the programs that shade ray-tracing hits
+  (`LEONIDA_RT_RESOLVE`, on by default here before) and of the probes' ray activation
+  (`LEONIDA_ACTIVATE_RAYS=0`). Without it those programs are made and run, so a cold start makes
+  about 1,000 more pipelines.
+- `LEONIDA_AMBIENT_PROGRAMS=resolve:<hash>;radiance:<hash>;air:<hash>;miss:<hash>`: the programs
+  the stand-in follows. `LEONIDA_AMBIENT` turns on only with `1`; its strength is
+  `LEONIDA_AMBIENT_SHARE` (0.8 in `nvidia-swap`).
+
+A local profile is chosen like any other, for example `"profiles": ["nvidia-swap", "mine"]` with
+`mine` defined in the local file. Not measured: a run with these set from a local profile.

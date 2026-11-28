@@ -182,8 +182,7 @@ thread_local! {
 /// keeps its nearest depth and motion with 64-bit atomics into a texture that
 /// a later full-screen draw writes into the scene depth and motion vectors
 /// with the depth test off: glass behind a character's hair took the hair's
-/// place there, and the heat-haze and in-scattering pass
-/// (731a39171b568298), which picks its effect by each pixel's distance, read
+/// place there, and the heat-haze and in-scattering pass, which picks its effect by each pixel's distance, read
 /// those pixels at the glass's (or the world's beyond it) distance. Off by
 /// default. Part of the translation: the shader cache keys on it
 /// (`leonida-gpu`'s does, while it is on).

@@ -284,8 +284,17 @@ const LIST: &[Switch] = &[
         help: "Lights rooms the sun and lamps do not reach, in place of the console's traced \
                light.",
         group: Group::Picture,
-        values: &[c("0", "OFF"), c("0.5", "0.5"), c("0.8", "0.8"), c("1", "1.0")],
+        values: OFF_ON,
         default: "0",
+        live: false,
+    },
+    Switch {
+        name: "LEONIDA_AMBIENT_SHARE",
+        label: "LIGHT ESTIMATE STRENGTH",
+        help: "How much of the light estimate is used, with LIGHT ESTIMATE on.",
+        group: Group::Picture,
+        values: &[c("0.5", "0.5"), c("0.8", "0.8"), c("1", "1.0")],
+        default: "1",
         live: false,
     },
     Switch {
