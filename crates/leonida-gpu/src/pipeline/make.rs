@@ -79,7 +79,7 @@ fn parse_names(set: &str) -> Vec<Vec<u8>> {
 /// Shader hashes whose pipelines are left out in every build
 /// (`LEONIDA_LEAVE_OUT=<16 hex digits>[,..]`; `LEONIDA_SKIP_PIPELINES` does
 /// the same in diagnostics builds only). The decal heap's
-/// `CS_DefragHeap_ComputeRelocations` (02384a60fda6f2d0), translatable for
+/// defragmentation program, translatable for
 /// 32-lane hosts through host waves that meet by spinning, took 11.85 ms of
 /// the card a frame in the first gameplay area (timing run, 2026-11-26).
 fn leave_out() -> &'static [String] {
@@ -94,8 +94,7 @@ fn leave_out() -> &'static [String] {
     })
 }
 
-/// The light in the water's volume, in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled`
-/// and `_Tiled_LocalLights`, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
+/// The light in the water's volume, in tiles (two variants, GTA VI 1.0.2.1): programs of one 64-lane wave a group, which a
 /// host of 32-lane waves gets in the wave-wide form only (`leonida_shader::emit`, 4 and 7
 /// branches taken wave-wide). In that form they leave whole tiles of open water dark, around
 /// boats, along shores and under bridges, and take about 15 ms of the card a frame (RTX 5070,

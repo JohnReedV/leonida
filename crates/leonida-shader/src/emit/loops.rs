@@ -57,7 +57,7 @@ impl Lower<'_> {
     /// The console runs it only if the first thread's lane still runs there: a group whose
     /// first thread has left (its pixel is not water, say) starts from what the group before
     /// it left in LDS, which on the console is the neighbouring tile's sane values and on a
-    /// PC card is anything. Seen in `water_shading:CS_TransmissionVolumetrics_Tiled`
+    /// PC card is anything. Seen in the water's tiled volumetric light
     /// (the game, build 1.0.2.1, capture water3, RTX 4070 SUPER): it keeps the tile's least and
     /// greatest depth in LDS, set to "none yet" by thread (0,0) after the lanes off the water
     /// have left; of 124 tiles whose first pixel was not water 71 wrote nothing (dark slabs

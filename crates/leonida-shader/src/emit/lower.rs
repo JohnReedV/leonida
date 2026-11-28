@@ -1027,7 +1027,7 @@ pub(super) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
+    /// Seen in the cloud pass's ray-tile sort (256 threads, the game, build 1.0.2.1; captures
     /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
     /// entries a thread, the last threads none; the host waves of those read the bins' counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068
@@ -1360,7 +1360,7 @@ thread_local! {
 
 /// `LEONIDA_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
 /// sampler that filters linearly and clamps (`image_sample_lz`: the colour
-/// grading's 33^3 and 64^3 tables in PS_CompositeNMB) is done in the shader:
+/// grading's 33^3 and 64^3 tables in the composite pass) is done in the shader:
 /// the eight texels around the point are read as they are (`textureLoad`)
 /// and weighted by distance, instead of the card's filtered sample.
 /// Off by default: an experiment. In some runs the composite's first table
@@ -1996,7 +1996,7 @@ impl<'a> Lower<'a> {
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // the other half of its dst, a deferred pixel program): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
@@ -2672,7 +2672,7 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
-        // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
+        // exchanges' dwords past it must fit (the triangle clip's meshlet program uses all 32 KiB).
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("LEONIDA_WAVE_WHY").is_some() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
@@ -4588,7 +4588,7 @@ impl<'a> Lower<'a> {
     /// the counter (one load every lane shares, behind a fence so that it is read again)
     /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
     /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
-    /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
+    /// 11.9 ms a frame for the decal heap's defragmentation alone, run 184458.) The code
     /// after it is in a new block ([`Self::cur`]).
     fn meet(&mut self) {
         if self.pairs.is_none() {
@@ -5606,7 +5606,7 @@ impl<'a> Lower<'a> {
         // So: the dword's place, and whether it is inside (`None`: not asked; the place is then
         // taken as inside, as before 2026-11-27, `LEONIDA_LDS_BOUNDS=0`). A place outside is
         // given as the last dword inside: reads of it are replaced by 0, writes left out.
-        // Seen in `CS_SortRayTiles` (the cloud pass's sort of its ray tiles, 256 threads a group):
+        // Seen in the cloud pass's sort of its ray tiles (256 threads a group):
         // a counting sort over 256 bins in LDS, the bin a thread clears and reads addressed by
         // its number in the whole dispatch. Of the 32 groups dispatched only the first has
         // entries of its own to sort; the 31 others clear and read at up to 32 KiB behind their
@@ -11408,7 +11408,7 @@ impl<'a> Lower<'a> {
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
+        // (a textured pixel program, 2026-11-24, run 12).
         // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card

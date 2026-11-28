@@ -321,8 +321,7 @@ struct BakeSync {
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
+/// The pixel shaders of the title's decoration bake, by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
@@ -2586,8 +2585,7 @@ impl State {
 
     /// The title slots a draw of the title's bake can pick textures from.
     ///
-    /// The bake programs (`PS_BakeDecorations_*`, `PS_DecorationBlend_*`,
-    /// from their native code) name no texture in a table: the skin's own
+    /// The bake programs (from their native code) name no texture in a table: the skin's own
     /// texture is the heap slot at byte 0x20 of the constants at table 1,
     /// and each decoration's textures are slots named in its record of the
     /// structured buffer at table 1 (304 bytes a record), the records from
@@ -4160,7 +4158,7 @@ impl State {
     /// not decoded here).
     ///
     /// Where the slots are, for the title's character shaders
-    /// (`PS_DeferredPedTexturedNC`, from their native code): in the small
+    /// (from their native code): in the small
     /// buffers and constants of the draw's own table (every word of those
     /// that names a texture view gets a line); in the material record, at
     /// the byte offset the draw's constants (table 1, dword 56) hold at

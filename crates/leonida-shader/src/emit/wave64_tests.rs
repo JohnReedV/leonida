@@ -661,7 +661,7 @@ fn lanes_past_32_take_the_high_dword_of_a_mask_held_as_a_number() {
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
 /// and a number on the other, and is read as a number after the join, as the trace programs
 /// keep their lanes' masks and their node numbers on one stack
-/// (`deferred_tiled:CS_LaserLightShadowRaytracing`, s46 at 0x104, 0x75c and 0x188). The
+/// (a ray-traced shadow program of the title, s46 at 0x104, 0x75c and 0x188). The
 /// mask arrives as the ballot of its lanes.
 #[test]
 fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
@@ -824,7 +824,7 @@ fn lowered_with_wave(
 /// edge is taken as the console takes it, by each console wave as a whole, and the two console
 /// waves go round 4 and 8 times: their host waves meet per console wave
 /// ([`lower::with_pair_meetings`]). A group barrier in the loop would wait for the threads of
-/// the console wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose
+/// the console wave that left it (the decal heap's defragmentation, groups of 128, whose
 /// console waves walk a heap each its own way).
 #[test]
 fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
