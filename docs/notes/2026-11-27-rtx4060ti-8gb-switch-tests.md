@@ -139,5 +139,29 @@ tester's words the new one.
   the fix stopped that one.
 - The tester sent a screenshot from this run; it is not described here.
 
-Not measured: any run with all eight on in the prison, on the same day as runs 1 to 7; the
-robbery and its escape on the build with the fix.
+## A second `nvidia-8gb` pair, from the launcher
+
+A pair the launcher ran, 2026-11-28: release build 625, commit `b89f2af` on `main` (so it has
+the constant buffer view fix), driver 621.40, 1920x1080 at 120 Hz, `base`, warm-up done before
+testing, frame log on. The launcher chose the order: `base` first, then `base` with
+`nvidia-8gb`. Figures are for the last 124 s of each run.
+
+| Run | fps | Median frame | 99 % under | Longest | Over 50 ms | Over 100 ms | Draws | Played | End |
+|---|---|---|---|---|---|---|---|---|---|
+| `base` | 6.9 | 64 ms | 810 ms | 1,712 ms | 579 | 335 | 8,028 | 558 s of 1,086 s | froze, stopped after 18:06 |
+| `base` and `nvidia-8gb` | 4.9 | 166 ms | 899 ms | 1,715 ms | 520 | 505 | 5,592 | 144 s of 240 s | device reset after 4:00 |
+
+- The two windows are not the same scene. The `base` run reached the robbery's escape from the
+  police, where the tester stopped; the `nvidia-8gb` run had only 144 s of play before the
+  device was reset, so its last two minutes were early in the game (a guess from the play
+  times). So 64 against 166 ms says nothing about the profile.
+- The `nvidia-8gb` run ended with the device removed (`0x887A0005`, crash report written). This
+  card also lost the device with `base` alone, twice (the robbery and the boat cutscene above),
+  so one removal with the profile doesn't show the profile causes it.
+- The `base` run froze, and the launcher stopped it: exit code 0, no device removed.
+- The tester felt about the same speed with the profile and saw a different picture, with no
+  black or missing parts. Their longer comment came through cut off after "In the prison, the
+  graphics are extremely dark."
+
+Not measured: any run with all eight on in the prison, on the same day as runs 1 to 7; a pair
+with and without `nvidia-8gb` in the same scene that both reach their time limit.
