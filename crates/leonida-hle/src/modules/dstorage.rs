@@ -1818,6 +1818,7 @@ fn into_pages(
     // place through one view.
     if let Some(mut window) = dest.window(len) {
         let filled = fill(window.bytes()).map(drop);
+        drop(window);
         dest.written(len);
         return filled;
     }
