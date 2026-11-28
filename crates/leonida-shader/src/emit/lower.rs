@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::UserData;
+use super::{ImageBinding, UserData};
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
@@ -24,6 +24,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+
+#[path = "image_class.rs"]
+mod image_class;
 
 #[path = "buffer.rs"]
 mod buffer;
@@ -66,6 +69,7 @@ pub(crate) struct Lowered {
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
+    pub image_bindings: Vec<ImageBinding>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
@@ -124,9 +128,21 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    let enabled = std::env::var_os("LEONIDA_UINT_IMAGES").is_some_and(|v| v == "1");
+    lower_options(parts, counted, enabled)
+}
+
+#[cfg(test)]
+pub(super) fn lower_with_image_classes(parts: &Parts, enabled: bool) -> Result<Lowered, ShaderError> {
+    lower_options(parts, counted_in_threads(parts), enabled)
+}
+
+fn lower_options(parts: &Parts, counted: bool, enabled: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        let mut lower = Lower::new(parts, &bad);
+        lower.uint_images = enabled;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -308,6 +324,8 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    image_bindings: Vec<ImageBinding>,
+    uint_images: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -1984,6 +2002,8 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            image_bindings: Vec::new(),
+            uint_images: false,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -2669,7 +2689,7 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+    fn body(&mut self, counted: bool) -> Result<(), Stop> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
         // exchanges' dwords past it must fit (the triangle clip's meshlet program uses all 32 KiB).
@@ -2797,6 +2817,17 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.s.m.expand_guarded_stores();
+        if !self.image_bindings.is_empty() && self.s.user_data > 64 {
+            return Err(Stop::Fail(ShaderError::Unsupported {
+                offset: 0,
+                what: "image classes exceed the root constant budget",
+            }));
+        }
+        Ok(())
+    }
+
+    fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
+        self.body(counted)?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2818,6 +2849,7 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             dxil: self.s.finish(),
             user_data,
+            image_bindings: self.image_bindings,
             samplers: self.samplers,
         })
     }
@@ -3212,17 +3244,7 @@ impl<'a> Lower<'a> {
         let index = match known {
             Some(index) => index,
             None => {
-                let first = self.user_first();
-                let layout = &self.x.native.layout;
-                let mut index = layout
-                    .iter()
-                    .map(|e| u32::from(e.user_data) + e.sgprs)
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_sub(first);
-                while self.user_reads.contains_key(&index) {
-                    index += 1;
-                }
+                let index = self.next_host_word();
                 self.user_reads.insert(
                     index,
                     UserData {
@@ -3236,6 +3258,19 @@ impl<'a> Lower<'a> {
             }
         };
         self.user_at(index)
+    }
+
+    /// Reserve from the same namespace as guest and all other host-supplied words.
+    fn next_host_word(&self) -> u32 {
+        let mut index = self.x.native.layout.iter()
+            .map(|e| u32::from(e.user_data) + e.sgprs)
+            .max().unwrap_or(0).saturating_sub(self.user_first());
+        while self.user_reads.contains_key(&index)
+            || self.image_bindings.iter().any(|b| b.word == index)
+        {
+            index += 1;
+        }
+        index
     }
 
     /// User-data dword `index`, loaded in the entry block.
