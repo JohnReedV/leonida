@@ -924,25 +924,99 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
-        return false;
-    };
-    let (mut within, mut done) = (offset % PAGE, 0);
-    for (slice, n) in &runs {
-        let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `runs`
-            // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
-        } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+    resolve_pages(pages, offset, data.len()).is_some_and(|runs| runs.write(data))
+}
+
+/// A destination's physical pages resolved to their sections: the page
+/// numbers are read once and the sections held, so the title may change its
+/// page list or free the pages before the write without the write going
+/// astray (DirectStorage with `LEONIDA_PAGE_LIST=submit` or `enqueue`).
+pub(crate) struct PageRuns {
+    runs: Vec<(Slice, usize)>,
+    within: usize,
+    len: usize,
+}
+
+/// Bytes `[offset, offset + len)` of `pages`, resolved; `None` if a page is
+/// unknown or `pages` ends early.
+pub(crate) fn resolve_pages(pages: &[usize], offset: usize, len: usize) -> Option<PageRuns> {
+    Some(PageRuns {
+        runs: runs(pages, offset, len)?,
+        within: offset % PAGE,
+        len,
+    })
+}
+
+impl PageRuns {
+    /// Copies `data` (at most the resolved length) in. False if the host
+    /// fails.
+    pub(crate) fn write(&self, data: &[u8]) -> bool {
+        let (mut within, mut done) = (self.within, 0);
+        for (slice, n) in &self.runs {
+            if done == data.len() {
+                break;
+            }
+            let k = (n * PAGE - within).min(data.len() - done);
+            if let Some(at) = slice.section.window(slice.index, *n) {
+                let to = (at + within) as *mut u8;
+                // SAFETY: committed bytes of the section's view, which `runs`
+                // holds; the title's other uses of them race as on the console.
+                unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to, k) };
+            } else {
+                let Some(mut view) = View::map(slice, *n) else {
+                    return false;
+                };
+                view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+            }
+            (within, done) = (0, done + k);
         }
-        (within, done) = (0, done + k);
+        true
     }
-    true
+
+    /// The bytes in place when they are one run of one section.
+    pub(crate) fn window(&self) -> Option<PageWindow> {
+        let [(slice, n)] = self.runs.as_slice() else {
+            return None;
+        };
+        let view = match slice.section.window(slice.index, *n) {
+            Some(at) => Window::Kept(at, slice.section.clone()),
+            None => Window::Own(View::map(slice, *n)?),
+        };
+        Some(PageWindow {
+            view,
+            within: self.within,
+            len: self.len,
+        })
+    }
+
+    /// As [`pages_written`] for the first `len` bytes, for the pages as
+    /// resolved: a page the title has since unmapped shows nowhere and is not
+    /// told.
+    pub(crate) fn written(&self, len: usize) {
+        let mut left = len.min(self.len);
+        if left == 0 {
+            return;
+        }
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
+        {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            let mut within = self.within;
+            for (first, n) in &self.runs {
+                for k in 0..*n {
+                    if left == 0 {
+                        break;
+                    }
+                    let bytes = (PAGE - within).min(left);
+                    let slice = Slice { section: first.section.clone(), index: first.index + k };
+                    pieces.extend(shown.at(&slice).into_iter().map(|(at, _)| (at + within, bytes)));
+                    (within, left) = (0, left - bytes);
+                }
+            }
+        }
+        for (at, bytes) in merged(pieces) {
+            tell_written(at, bytes);
+        }
+    }
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
@@ -979,19 +1053,7 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
-        return None;
-    };
-    let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
-        None => Window::Own(View::map(slice, *n)?),
-    };
-    Some(PageWindow {
-        view,
-        within: offset % PAGE,
-        len,
-    })
+    resolve_pages(pages, offset, len)?.window()
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -1024,6 +1086,11 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
             pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
         }
     }
+    merged(pieces)
+}
+
+/// `pieces` (address, bytes) sorted and joined where they touch.
+fn merged(mut pieces: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     pieces.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (at, bytes) in pieces {
@@ -1047,11 +1114,16 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
-        if stream_notice() {
-            leonida_gpu::kernel_will_write(at, bytes);
-        } else {
-            leonida_gpu::title_memory_written(at, bytes, true);
-        }
+        tell_written(at, bytes);
+    }
+}
+
+/// Tells the GPU side that DirectStorage wrote `bytes` the title sees at `at`.
+fn tell_written(at: usize, bytes: usize) {
+    if stream_notice() {
+        leonida_gpu::kernel_will_write(at, bytes);
+    } else {
+        leonida_gpu::title_memory_written(at, bytes, true);
     }
 }
 
