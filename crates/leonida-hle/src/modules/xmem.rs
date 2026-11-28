@@ -845,9 +845,18 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     leonida_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    leonida_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    leonida_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.0 as usize,
+        (slice.index * PAGE) as u64,
+    );
     for k in 0..len.div_ceil(PAGE) {
-        physical.shown.entry(slice.key(k)).or_default().push(base + k * PAGE);
+        physical
+            .shown
+            .entry(slice.key(k))
+            .or_default()
+            .push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
     true
@@ -892,14 +901,24 @@ fn join_placeholders(base: usize, len: usize) -> bool {
     let last_start = last.AllocationBase as usize;
     let last_len = end - last_start;
     for (start, size, split) in [
-        (base, first_end - base, (first.AllocationBase as usize) < base),
+        (
+            base,
+            first_end - base,
+            (first.AllocationBase as usize) < base,
+        ),
         (last_start, last_len, end < last_end),
     ] {
         // SAFETY: split, never release; the queried range is reserved and
         // serialized with every other physical mapping by the caller.
-        if split && unsafe {
-            VirtualFree(start as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
-        } == 0 {
+        if split
+            && unsafe {
+                VirtualFree(
+                    start as *mut c_void,
+                    size,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            } == 0
+        {
             return false;
         }
     }
@@ -908,7 +927,13 @@ fn join_placeholders(base: usize, len: usize) -> bool {
     const COALESCE_PLACEHOLDERS: u32 = 1;
     // SAFETY: coalescing preserves the address reservation and all mapped
     // neighbors; it never releases address space or changes physical contents.
-    unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | COALESCE_PLACEHOLDERS) != 0 }
+    unsafe {
+        VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE | COALESCE_PLACEHOLDERS,
+        ) != 0
+    }
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1344,7 +1369,10 @@ mod tests {
         assert!(!a.is_null());
         // Scatter first: each page occupies a separate host placeholder.
         let addresses = [a, a.wrapping_byte_add(PAGE), a.wrapping_byte_add(2 * PAGE)];
-        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()), 1);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()),
+            1
+        );
         assert!(write_physical(&pages, 0, &[11]));
         assert!(write_physical(&pages, PAGE, &[22]));
         assert!(write_physical(&pages, 2 * PAGE, &[33]));
