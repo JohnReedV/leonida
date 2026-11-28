@@ -1993,7 +1993,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show_as(base, len, &slice, own, quiet) {
+    if !show_as(base, len, &slice, own, quiet, Some(physical)) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -2024,11 +2024,18 @@ fn split(base: usize, len: usize) {
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
-    show_as(base, len, slice, own, false)
+    show_as(base, len, slice, own, false, None)
 }
 
 /// [`show`]; `quiet`: a failure to map is not said.
-fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+fn show_as(
+    base: usize,
+    len: usize,
+    slice: &Slice,
+    own: bool,
+    quiet: bool,
+    physical: Option<&mut Physical>,
+) -> bool {
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2050,6 +2057,12 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         split(base, len);
         view = map_view();
     }
+    if view.Value as usize != base
+        && len > PAGE
+        && physical.is_some_and(|p| join_placeholders(p, base, len))
+    {
+        view = map_view();
+    }
     if view.Value as usize != base {
         if quiet {
             return false;
@@ -2068,6 +2081,84 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         return false;
     }
     true
+}
+
+/// Repair a fragmented reservation after a replacement was refused. Only
+/// this slow path queries the host: successful mappings keep their old cost.
+/// The caller retains the physical-map lock and remapping guard throughout.
+fn join_placeholders(physical: &mut Physical, base: usize, len: usize) -> bool {
+    let Some(end) = base.checked_add(len).filter(|&end| end > base) else {
+        return false;
+    };
+    let region = |at: usize| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query of this process into our sized output buffer.
+        let read = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        (read != 0 && info.State == MEM_RESERVE).then_some(info)
+    };
+    let (Some(first), Some(last)) = (region(base), region(end - 1)) else {
+        return false;
+    };
+    let Some(first_end) = (first.BaseAddress as usize).checked_add(first.RegionSize) else {
+        return false;
+    };
+    let Some(last_end) = (last.BaseAddress as usize).checked_add(last.RegionSize) else {
+        return false;
+    };
+    if first_end >= end {
+        return false; // not a fragmented range
+    }
+    // The hole table is only a shortcut for host calls. Splitting or joining
+    // changes those extents; discard intersecting entries before either call,
+    // including when a later call fails. Unaffected reservations stay known.
+    physical.holes.retain(|&at, size| at.saturating_add(*size) <= base || at >= end);
+    // Trim only the two outside placeholders, leaving neighboring addresses
+    // reserved. The preserve flag refuses ordinary reservations and mappings.
+    // VirtualQuery starts its region at the queried page, not necessarily
+    // the reservation's start. AllocationBase identifies the placeholder.
+    let last_start = last.AllocationBase as usize;
+    let last_len = end - last_start;
+    for (start, size, split) in [
+        (
+            base,
+            first_end - base,
+            (first.AllocationBase as usize) < base,
+        ),
+        (last_start, last_len, end < last_end),
+    ] {
+        // SAFETY: split, never release; the queried range is reserved and
+        // serialized with every other physical mapping by the caller.
+        if split
+            && unsafe {
+                VirtualFree(
+                    start as *mut c_void,
+                    size,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                )
+            } == 0
+        {
+            return false;
+        }
+    }
+    // MEM_COALESCE_PLACEHOLDERS. The host requires the exact combined extent
+    // and refuses any intervening mapped page or ordinary reservation.
+    const COALESCE_PLACEHOLDERS: u32 = 1;
+    // SAFETY: coalescing preserves the address reservation and all mapped
+    // neighbors; it never releases address space or changes physical contents.
+    unsafe {
+        VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE | COALESCE_PLACEHOLDERS,
+        ) != 0
+    }
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -2506,7 +2597,7 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
         split(base, len);
-        if !one_placeholder_there(base, len) {
+        if !one_placeholder_there(base, len) && !join_placeholders(physical, base, len) {
             return map(physical, base, len, slice);
         }
     }
@@ -3633,6 +3724,74 @@ mod tests {
         assert_eq!(query(a).host.State, MEM_COMMIT);
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn consecutive_pages_replace_fragmented_views() {
+        for lazy in [false, true] {
+            let pages = allocate(3);
+            let a = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                3 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!a.is_null());
+            // Scatter first: each page occupies a separate host placeholder.
+            let addresses = [a, a.wrapping_byte_add(PAGE), a.wrapping_byte_add(2 * PAGE)];
+            assert_eq!(
+                XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()),
+                1
+            );
+            assert!(write_physical(&pages, 0, &[11]));
+            assert!(write_physical(&pages, PAGE, &[22]));
+            assert!(write_physical(&pages, 2 * PAGE, &[33]));
+            // A contiguous request must work after earlier mapping fragmentation.
+            assert_eq!(map_pages(a, 3, pages.as_ptr(), lazy), a);
+            for (at, expected) in addresses.into_iter().zip([11, 22, 33]) {
+                // SAFETY: a successful mapping; a lazy view materializes on touch.
+                assert_eq!(unsafe { at.cast::<u8>().read() }, expected);
+                assert_eq!(query(at).host.State, MEM_COMMIT);
+            }
+            assert_eq!(map_pages(a, 3, std::ptr::null(), lazy), a);
+            assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        }
+    }
+
+    #[test]
+    fn remapping_part_of_fragmented_placeholders_preserves_neighbors() {
+        for lazy in [false, true] {
+            let pages = allocate(7);
+            let a = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                7 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!a.is_null());
+            let at = |i| a.wrapping_byte_add(i * PAGE);
+            for i in [0, 3, 6] {
+                assert_eq!(map_pages(at(i), 1, pages[i..].as_ptr(), lazy), at(i));
+                assert!(write_physical(&pages, i * PAGE, &[10 + i as u8]));
+            }
+            // The request cuts into the reserved holes on both sides of page 3.
+            assert_eq!(map_pages(at(2), 3, pages[2..].as_ptr(), lazy), at(2));
+            for i in [0, 3, 6] {
+                // SAFETY: the mappings above are live, materialized on touch if lazy.
+                assert_eq!(unsafe { at(i).cast::<u8>().read() }, 10 + i as u8);
+                assert_eq!(query(at(i)).host.State, MEM_COMMIT);
+            }
+            for i in [1, 5] {
+                assert_eq!(query(at(i)).host.State, MEM_RESERVE);
+            }
+            for i in [2, 4] {
+                assert_eq!(query(at(i)).host.State, MEM_COMMIT);
+            }
+            assert_eq!(map_pages(a, 7, std::ptr::null(), lazy), a);
+            assert_eq!(XMemFreePhysicalPages(7, pages.as_ptr()), 1);
+        }
     }
 
     /// What a title that maps and unmaps pages all the time costs the
