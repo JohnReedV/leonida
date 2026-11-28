@@ -366,8 +366,16 @@ fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
 /// one dispatch was dropped after the half second of budget, and the room
 /// before stayed blended over the picture for minutes (VIctory-NVIDIA
 /// 8d5f456f, from fxceless/victory-fork a42b627). The pipeline library has
-/// it on the next run. A making that took longer than the title's 30 s
-/// watchdog would trip it, so it stays off unless
+/// it on the next run.
+///
+/// The risk is the title's 30 s GPU watchdog. The asking thread makes the
+/// pipeline itself unless a worker has begun it. With no earlier run to start
+/// pipelines early from ([`early`]), every compute pipeline first met in a
+/// frame is made one after another on the title's recording threads, not by
+/// the workers; after a driver or translator change the workers start the
+/// known ones early but still have to make them all. Made on the recording
+/// threads, the first world frame's pipelines took that frame past the
+/// watchdog (decision 0007, see the top of this file). So it stays off unless
 /// `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (upstream has it on).
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
