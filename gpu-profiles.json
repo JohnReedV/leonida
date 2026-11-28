@@ -75,7 +75,7 @@
       "name": "wine-page-windows",
       "opt_in": true,
       "match": {},
-      "measured": "i9-14900KS, 64 GB, Pop!_OS 22.04, Proton 11.0, 2026-11-28: synthetic physical-page write benchmark; CPU timings and unattended run limits are in docs/notes/2026-11-28-persistent-page-windows.md. Host GPU: RTX 5090, driver 580.173.02; GPU unused by the benchmark. Gameplay FPS improvement is unmeasured. Wine only; off by default.",
+      "measured": "i9-14900KS, 64 GB, Pop!_OS 22.04, Proton 11.0, 2026-11-28: six alternating optimized synthetic benchmark pairs, 32,768 writes over 64 warm pages: 1 KiB median 326.819 -> 3.880 ms; 64 KiB median 607.776 -> 43.673 ms. Details and unattended run limits: docs/notes/2026-11-28-persistent-page-windows.md. Host GPU: RTX 5090, driver 580.173.02; GPU unused by the benchmark. Gameplay FPS improvement is unmeasured. Wine only; off by default.",
       "env": {
         "LEONIDA_DSTORAGE_PERSISTENT_VIEW": "1"
       }

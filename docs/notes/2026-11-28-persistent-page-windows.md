@@ -43,3 +43,23 @@ while retaining a window, forced whole-view failure, eight concurrent disjoint w
 and an overlapping writer waiting while an independent page remains writable. Existing
 tests cover range validation, cross-allocation writes and mapping behavior. The complete
 memory suite passes with the production switch both on and off under Proton.
+
+## CPU measurements
+
+Six alternating pairs, no game or build running during measurement; milliseconds for the
+whole 32,768-write loop, including page lookup, window creation/drop and filling the bytes:
+
+| Write size | Main median (range) | Persistent median (range) | Median speedup |
+|---|---:|---:|---:|
+| 1 KiB | 326.819 (325.634-343.148) | 3.880 (3.835-3.950) | 84.2x |
+| 64 KiB | 607.776 (605.043-626.071) | 43.673 (43.620-43.768) | 13.9x |
+
+A candidate run with the switch off took 330.340 and 607.659 ms respectively, consistent
+with retaining the original path. Every run verified the final bytes through independent
+views. These are warm synthetic CPU measurements on one host, not a throughput guarantee
+for cold streaming or an FPS gain.
+
+Local Proton validation passed all 20 memory tests and all 16 DirectStorage tests with the
+switch on, then again with it off. Windows CI at `76144d2` passed 839 tests (20 ignored),
+including all five new persistent-window regressions, both default and all-features Clippy,
+and the asset policy. The ignored benchmark is intended for explicit performance runs.
