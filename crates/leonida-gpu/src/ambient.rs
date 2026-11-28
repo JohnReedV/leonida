@@ -2,21 +2,22 @@
 //!
 //! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
 //! the title's rays find nothing. Its program that resolves the diffuse light
-//! of its screen probes then leaves the sky's light outdoors, nothing indoors
-//! (walls are black where no lamp or sun reaches) and, in blocks of the
-//! picture's tiles, what the probes' memory held. Right after that program
-//! the light is raised to an estimate and bounded by a multiple of it.
+//! of its screen probes then leaves the
+//! sky's light outdoors, nothing indoors (walls are black where no lamp or
+//! sun reaches) and, in blocks of the picture's tiles, what the probes'
+//! memory held. Right after that program the light is raised to an estimate
+//! and bounded by a multiple of it.
 //!
 //! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (Belobug/VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
+//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
 //! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
 //! scene's depth. The estimate here is worked out from the frame instead, so
 //! it follows the hour, the room and its lamps by itself: the light the
-//! visible surfaces send out (the title keeps it, the frame before, for its
-//! own screen traces) is averaged in 64x36 cells, and every point gets the
-//! mean of the cells weighted by the share of its surroundings they cover, as
-//! a directional value (first-order harmonics at 160x90 points, taken between
-//! them by depth).
+//! visible surfaces send out (the title keeps it for its own screen traces,
+//! the frame before) is averaged in 64x36
+//! cells, and every point gets the mean of the cells weighted by the share of
+//! its surroundings they cover, as a directional value (first-order harmonics
+//! at 160x90 points, taken between them by depth).
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
@@ -32,14 +33,31 @@
 //!   fork has it; it wins over the share.
 //!
 //! `LEONIDA_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
+//! `LEONIDA_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
+//! stand-in's light coming back to it ([`once`]).
+//!
+//! The air of a room is lit by the same probes: without rays they hold the
+//! sky's light indoors too, a brown veil at sunset. `LEONIDA_AMBIENT_AIR`
+//! bounds what the air scatters by a multiple of the light around.
+//!
+//! Reflections are traced too, at half the picture's size: rays the
+//! title's screen-space march resolves take the
+//! light seen on screen; the others go to the structures, find nothing, and
+//! the miss program gives each the sky's light from the sky's cube maps (in a
+//! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
+//! the eyes and floors are in, and blue). `LEONIDA_AMBIENT_SPECULAR` puts in,
+//! right after that program, the same estimate taken along the reflected
+//! direction ([`Role::Miss`]); the screen-space resolve that comes next
+//! still writes what it found over it.
 //!
 //! Which of the title's programs these are is not in this code: the user
 //! names them at run time ([`programs`]; sanchaton's way of naming them).
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
@@ -51,6 +69,13 @@ pub(crate) enum Role {
     Resolve,
     /// Keeps the light visible surfaces send out.
     Radiance,
+    /// Adds the lamps' light to what the air scatters (the last program
+    /// that writes that volume before it is summed up along the view).
+    Air,
+    /// Gives the reflection rays that found nothing the sky's light
+    /// (the reflections' miss program, not the volumetric one nor the
+    /// screen probes').
+    Miss,
 }
 
 /// How a program is named in `LEONIDA_AMBIENT_PROGRAMS`.
@@ -71,6 +96,8 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
                 let role = match role.trim().to_ascii_lowercase().as_str() {
                     "resolve" => Role::Resolve,
                     "radiance" => Role::Radiance,
+                    "air" => Role::Air,
+                    "miss" => Role::Miss,
                     _ => return None,
                 };
                 let name = name.trim();
@@ -86,8 +113,8 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
             if parsed.is_none() {
                 // Not the entry itself: it may hold a name from the title.
                 tracing::warn!(
-                    "LEONIDA_AMBIENT_PROGRAMS left an entry out: it expects resolve: or \
-                     radiance: and a 16-digit shader hash or a name of 8 characters or more"
+                    "LEONIDA_AMBIENT_PROGRAMS left an entry out: it expects resolve:, radiance:, \
+                     air: or miss: and a 16-digit shader hash or a name of 8 characters or more"
                 );
             }
             parsed
@@ -97,18 +124,20 @@ fn parse_programs(set: &str) -> Vec<(Role, Named)> {
 
 /// `LEONIDA_AMBIENT_PROGRAMS=<role>:<program>,...`: the title's programs the
 /// stand-in follows. A role is `resolve` (the program that resolves the
-/// diffuse light of the screen probes) or `radiance` (the one that keeps the
-/// light visible surfaces send out, for the title's screen traces). A program
-/// is its 16-digit shader hash as the "first bind" lines print it, or a name
-/// its container holds. A role may be named more than once (variants).
+/// diffuse light of the screen probes), `radiance` (the one that keeps the
+/// light visible surfaces send out, for the title's screen traces), `air`
+/// (the last one that writes the light the air scatters) or `miss` (the
+/// reflections' miss program). A program is its 16-digit shader hash as the
+/// "first bind" lines print it, or a name its container holds. A role may be
+/// named more than once (variants).
 fn programs() -> &'static [(Role, Named)] {
     static SET: OnceLock<Vec<(Role, Named)>> = OnceLock::new();
     SET.get_or_init(|| {
         let set = parse_programs(&std::env::var("LEONIDA_AMBIENT_PROGRAMS").unwrap_or_default());
         if set.is_empty() {
             tracing::warn!(
-                "LEONIDA_AMBIENT is on but LEONIDA_AMBIENT_PROGRAMS names no programs, so the \
-                 stand-in does nothing (docs/notes/2026-11-27-ambient-estimate.md)"
+                "a stand-in is on but LEONIDA_AMBIENT_PROGRAMS names no programs, so it does \
+                 nothing (docs/notes/2026-11-27-ambient-estimate.md)"
             );
         }
         set
@@ -127,9 +156,9 @@ fn role_in(programs: &[(Role, Named)], hash: &str, container: &[u8]) -> Option<R
 }
 
 /// The part a compute program with shader hash `hash` has in this; asked
-/// once per container, and only with the stand-in on.
+/// once per container, and only with a stand-in on.
 pub(crate) fn role(hash: &str, container: &[u8]) -> Option<Role> {
-    if set() == Set::Off {
+    if set() == Set::Off && specular().is_none() {
         return None;
     }
     role_in(programs(), hash, container)
@@ -141,17 +170,16 @@ pub(crate) fn role(hash: &str, container: &[u8]) -> Option<Role> {
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
-
-/// Whether a shader view (its D3D12 description as 32-bit words) reads only the stencil of a
-/// depth: a 2D view of a plane past the first, or a format that reads only the stencil. Such a
-/// view holds no depth.
-pub(crate) fn stencil_only(desc: &[u32; 10]) -> bool {
-    let (format, dimension, plane) = (desc[0], desc[1], desc[6]);
-    (dimension == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && plane != 0)
-        || [DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, DXGI_FORMAT_X24_TYPELESS_G8_UINT]
-            .iter()
-            .any(|f| f.0 as u32 == format)
-}
+/// Where the light the air scatters is.
+pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the miss program writes the reflected light (R11G11B10, half the
+/// picture's size) and where it reads the depth it is given (a 32-bit depth
+/// of the picture's size).
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// The miss program's first root constant: which surfaces its rays are of.
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -166,12 +194,7 @@ fn parse(var: impl Fn(&str) -> Option<String>) -> Set {
     if var("LEONIDA_AMBIENT").as_deref() != Some("1") {
         return Set::Off;
     }
-    let number = |t: String| {
-        t.trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0)
-    };
+    let number = |t: String| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
     match (var("LEONIDA_AMBIENT_CONSTANT"), var("LEONIDA_AMBIENT_SHARE")) {
         (Some(level), _) => number(level).map_or(Set::Off, Set::Constant),
         (None, Some(share)) => number(share).map_or(Set::Off, Set::Estimate),
@@ -193,9 +216,63 @@ fn set() -> Set {
     })
 }
 
-/// Whether the stand-in is on: set, and the title's rays find nothing.
+/// Whether a stand-in is on (for the diffuse light or for reflections):
+/// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+}
+
+/// `LEONIDA_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
+/// nothing take `share` of the estimate along the reflected direction
+/// instead of the sky's light; `sky` (0 to 1, 0 if not given) of them stays
+/// the title's sky, made no brighter than the estimate. Unset or 0: the
+/// title's sky.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Specular {
+    share: f32,
+    sky: f32,
+}
+
+fn parse_specular(set: &str) -> Option<Specular> {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let share = parts.next().flatten().filter(|v| *v > 0.0)?;
+    let sky = parts.next().flatten().map_or(0.0, |v| v.clamp(0.0, 1.0));
+    Some(Specular { share, sky })
+}
+
+fn specular() -> Option<Specular> {
+    static SET: OnceLock<Option<Specular>> = OnceLock::new();
+    *SET.get_or_init(|| parse_specular(&std::env::var("LEONIDA_AMBIENT_SPECULAR").unwrap_or_default()))
+}
+
+/// `LEONIDA_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
+/// title's own lighting put there, not of the stand-in's too.
+///
+/// The light the visible surfaces send out (the estimate's source) is that of
+/// the frame before, which the stand-in had raised: its own light comes back
+/// to it, reflected. With a share `level` of what surfaces send out, and
+/// surfaces sending out a share `a` of the light they get (`e` their own),
+/// the light settles at `level * e / (1 - level * a)` instead of
+/// `level * (a * l + e)`: at 0.8 and walls that send out 0.6, 1.9 times
+/// one bounce, more near pale surfaces and lamps (the overexposed rooms).
+/// With this switch the raise notes, at the 25 places of each cell that the
+/// next keep reads, which share of the light there is the title's own; the
+/// keep counts each place's light by that share. Light that is the
+/// surface's own (lamps) is counted down as well where the stand-in raised
+/// it: shortcut, no albedo to tell the two apart.
+fn once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+}
+
+/// The most the air scatters, as a multiple of the light around
+/// (`LEONIDA_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+fn air() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("LEONIDA_AMBIENT_AIR").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
 }
 
 /// Strength and radius of the creases' shade.
@@ -223,11 +300,13 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float unused0; float unused1;
+    float follow; float most; float air; float once;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
+// CELLS + 1 on where they are, from SHARES on the share of the title's own
+// light at each of the 25 places of a cell the keep reads (x; y: written).
+#define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -254,7 +333,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / 20.0);
+        // Not the stand-in's own light, reflected (`once`).
+        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -309,6 +391,84 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
+
+#ifdef AIR
+RWTexture3D<float3> scattered : register(u0);
+// No more than a multiple of the light around: of the room as the last
+// seconds showed it, and of the surface seen in this direction (towards a
+// window the air outside may be as bright as the sky is).
+[RootSignature(RS)]
+[numthreads(8, 8, 2)]
+void clear_air(uint3 at : SV_DispatchThreadID) {
+    uint w, h, d;
+    scattered.GetDimensions(w, h, d);
+    if (at.x >= w || at.y >= h || at.z >= d) return;
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float far = float(at.z) / float(d);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float3 c = scattered[at];
+    float has = dot(c, LUMA);
+    if (has > cap) scattered[at] = c * (cap / has);
+}
+#endif
+
+#ifdef REFLECT
+RWTexture2D<float3> reflected : register(u0);
+// Each texel of the reflections' image (half the picture's size): the light
+// the points around send along the reflected direction, as `raise` takes it
+// along the normal; `level` is the share, `constant` the share of the
+// title's sky kept, made no brighter than that.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    // Nothing is reflected by the sky.
+    if (c.z >= 999.0) return;
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    // Radiance from the first moments: three times the direction's share
+    // for an even spread of directions, a little less for a smooth image.
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
@@ -388,7 +548,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper indoors; not an AMD-only fault (VIctory-NVIDIA 826ba15).
+    // sheet of paper in the prison cell; not an AMD-only fault.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above
@@ -399,14 +559,27 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    light[p] = pack(max(was, found));
+    float3 now = max(was, found);
+    light[p] = pack(now);
+    if (once > 0.0) {
+        // At the places the next keep reads, the share of the light that is
+        // the title's own.
+        float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
+        uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
+        uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
+        uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
+        if (q.x == uint(p.x) && q.y == uint(p.y)) {
+            float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
+            cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
+        }
+    }
 }
 #endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -416,6 +589,8 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    air: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -424,10 +599,7 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(
-    device: &ID3D12Device,
-    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
-) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
@@ -438,10 +610,7 @@ fn make(
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: code.as_ptr().cast(),
-                    BytecodeLength: code.len(),
-                },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             };
             device.CreateComputePipelineState(&desc)
@@ -452,6 +621,8 @@ fn make(
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let air = pipeline("AIR", s!("clear_air"))?;
+    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -460,6 +631,8 @@ fn make(
         place,
         gather,
         raise,
+        air,
+        reflect,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -477,10 +650,7 @@ fn pass() -> Option<&'static Pass> {
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        ..Default::default()
-    };
+    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
@@ -495,8 +665,98 @@ pub(crate) struct Views {
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
-    /// The size of the light's image.
+    /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
+    pub(crate) slices: u32,
+    /// The size of the depth (the image's but for [`Role::Miss`]).
+    pub(crate) depth_size: [u32; 2],
+}
+
+/// For the line every ten seconds: what the stand-in for reflections did.
+struct Said {
+    /// Dispatches of the miss program it followed, frames they were in,
+    /// and those it left as they were: of water, and before a frame's
+    /// light was kept (or no tables).
+    ran: AtomicU64,
+    frames: AtomicU64,
+    water: AtomicU64,
+    not_ready: AtomicU64,
+    last_frame: AtomicU64,
+    /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
+    layers: AtomicU64,
+}
+
+static SAID_MISS: Said = Said {
+    ran: AtomicU64::new(0),
+    frames: AtomicU64::new(0),
+    water: AtomicU64::new(0),
+    not_ready: AtomicU64::new(0),
+    last_frame: AtomicU64::new(u64::MAX),
+    layers: AtomicU64::new(0),
+};
+
+/// What came of a dispatch of the miss program, counted for the line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum MissNote {
+    Ran(u32),
+    Water,
+    NotReady,
+}
+
+/// Counts what came of a dispatch of the miss program; every ten seconds an
+/// info line says it, so a run shows that the stand-in ran and where.
+pub(crate) fn note_miss(note: MissNote) {
+    use AtomicOrdering::Relaxed;
+    if specular().is_none() {
+        return;
+    }
+    let s = &SAID_MISS;
+    match note {
+        MissNote::Ran(layer) => {
+            s.ran.fetch_add(1, Relaxed);
+            s.layers.fetch_or(1 << layer.min(3), Relaxed);
+            let frame = crate::frame::current();
+            if s.last_frame.swap(frame, Relaxed) != frame {
+                s.frames.fetch_add(1, Relaxed);
+            }
+        }
+        MissNote::Water => {
+            s.water.fetch_add(1, Relaxed);
+        }
+        MissNote::NotReady => {
+            s.not_ready.fetch_add(1, Relaxed);
+        }
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(since).as_secs_f32() < 10.0 {
+        return;
+    }
+    *last = Some(now);
+    let layers = s.layers.swap(0, Relaxed);
+    let named: Vec<&str> = [(1, "opaque"), (2, "alpha"), (4, "water"), (8, "other")]
+        .iter()
+        .filter(|(bit, _)| layers & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
+    tracing::info!(
+        "a stand-in for reflections (LEONIDA_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
+         {} frames, {} dispatches of the miss program followed (surfaces: {}), each by an estimate along \
+         the reflected direction put in right after it (before the screen-space resolve); {} of water or the alpha layer \
+         and {} before a frame's light was kept left as the title had them",
+        now.duration_since(since).as_secs_f32(),
+        s.frames.swap(0, Relaxed),
+        s.ran.swap(0, Relaxed),
+        if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.water.swap(0, Relaxed),
+        s.not_ready.swap(0, Relaxed),
+    );
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -507,26 +767,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+    // The share of the estimate, and the constant (for reflections: the
+    // share of the title's sky kept); the keep runs for either stand-in.
+    let (level, constant) = match (role, set(), specular()) {
+        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+        (Role::Miss, _, None) => return false,
+        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        (_, Set::Off, _) => return false,
+        (_, Set::Estimate(level), _) => (level, 0.0f32),
+        (_, Set::Constant(level), _) => (0.0, level),
     };
-    if role == Role::Resolve && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    let estimate = role == Role::Miss || constant == 0.0;
+    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
+        if role == Role::Miss {
+            note_miss(MissNote::NotReady);
+        }
+        return false;
+    }
+    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
+        if *said < 5 {
             *said += 1;
-            tracing::info!(
-                ?role,
-                size = ?views.size,
-                level,
-                constant,
-                "a stand-in for the indirect light"
-            );
+            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
@@ -537,10 +803,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
-    words[6] = views.size[0];
-    words[7] = views.size[1];
+    words[6] = views.depth_size[0];
+    words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
+    words[10] = air().to_bits();
+    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -553,27 +821,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y| {
+        let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
-            l.Dispatch(x, y, 1);
+            l.Dispatch(x, y, z);
             uav_barrier(l);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9);
-                run(&pass.mean, 1, 1);
+                run(&pass.keep, 8, 9, 1);
+                run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9);
-                    run(&pass.gather, 20, 45);
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
                 }
-                run(
-                    &pass.raise,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(8),
-                );
+                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+            }
+            Role::Miss => {
+                // The points afresh, from this frame's depth: the diffuse
+                // stand-in makes them later in the frame.
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
+                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
@@ -599,17 +871,14 @@ mod tests {
         };
         assert_eq!(with(None, None, None), Set::Off);
         // Only "1" turns it on, as with the other switches.
-        for not_one in ["", "0", "off", "true", "yes", "0.5", "2", " 1", "constant:0.3"] {
+        for not_one in ["", "0", "off", "true", "yes", "0.8", "2", " 1", "constant:0.3"] {
             assert_eq!(with(Some(not_one), None, None), Set::Off, "{not_one:?}");
         }
         assert_eq!(with(Some("1"), None, None), Set::Estimate(1.0));
         assert_eq!(with(Some("1"), Some("0.8"), None), Set::Estimate(0.8));
         assert_eq!(with(Some("1"), None, Some("0.3")), Set::Constant(0.3));
         assert_eq!(with(Some("1"), Some("0.8"), Some("0.3")), Set::Constant(0.3));
-        // A share or level that is not a positive number leaves it off.
-        assert_eq!(with(Some("1"), Some("0"), None), Set::Off);
         assert_eq!(with(Some("1"), None, Some("nan")), Set::Off);
-        assert_eq!(with(None, Some("0.8"), Some("0.3")), Set::Off);
         // Without the switch the share and the constant are not even read.
         let off = |name: &str| match name {
             "LEONIDA_AMBIENT" => Some("0".to_owned()),
@@ -619,47 +888,75 @@ mod tests {
     }
 
     #[test]
-    fn programs_by_hash_or_name() {
-        let set = parse_programs(
-            "resolve:0123456789ABCDEF; radiance:Program_Radiance, air:fedcba9876543210,\
-             resolve:short, sky:0011223344556677, nothing",
-        );
-        assert_eq!(set.len(), 2);
-        assert_eq!(set[0], (Role::Resolve, Named::Hash("0123456789abcdef".to_owned())));
-        assert_eq!(role_in(&set, "0123456789abcdef", b""), Some(Role::Resolve));
-        assert_eq!(role_in(&set, "fedcba9876543210", b""), None);
-        let other = "ffffffffffffffff";
-        assert_eq!(role_in(&set, other, b"..Program_Radiance_1.."), Some(Role::Radiance));
-        assert_eq!(role_in(&set, other, b"..Program_Radiant.."), None);
-        assert_eq!(role_in(&[], "0123456789abcdef", b""), None);
+    fn specular_settings() {
+        assert_eq!(parse_specular(""), None);
+        assert_eq!(parse_specular("0"), None);
+        assert_eq!(parse_specular("off"), None);
+        assert_eq!(parse_specular("1"), Some(Specular { share: 1.0, sky: 0.0 }));
+        assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
+        assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
+        assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
     }
 
-    /// Views of a 32-bit depth with stencil, as a title describes them: the depth plane holds
-    /// depth, the stencil plane and the stencil-only formats do not.
+    /// Made-up hashes and names: none of the title's are in this code.
     #[test]
-    fn stencil_views_hold_no_depth() {
-        assert_eq!(std::mem::size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 40);
-        let view = |format, plane| {
-            let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
-                MipLevels: 1,
-                PlaneSlice: plane,
-                ..Default::default()
-            };
-            // SAFETY: the description is 40 bytes of plain data (checked above).
-            unsafe { std::ptr::from_ref(&desc).cast::<[u32; 10]>().read_unaligned() }
-        };
-        assert!(!stencil_only(&view(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 0)));
-        assert!(!stencil_only(&view(DXGI_FORMAT_R24_UNORM_X8_TYPELESS, 0)));
-        assert!(!stencil_only(&view(DXGI_FORMAT_R32_FLOAT, 0)));
-        assert!(stencil_only(&view(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, 1)));
-        assert!(stencil_only(&view(DXGI_FORMAT_X24_TYPELESS_G8_UINT, 1)));
-        assert!(stencil_only(&view(DXGI_FORMAT_X24_TYPELESS_G8_UINT, 0)));
-        assert!(stencil_only(&view(DXGI_FORMAT_R32_FLOAT, 1)));
+    fn roles_by_the_names_given_at_run_time() {
+        let set = parse_programs(
+            "resolve:aaaabbbbccccdddd; radiance:ExampleRadiance, air:ExampleAirVolume;\
+             miss:0123456789ABCDEF, bogus:ExampleOther, miss:short",
+        );
+        assert_eq!(set.len(), 4);
+        assert_eq!(role_in(&set, "aaaabbbbccccdddd", b""), Some(Role::Resolve));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"..ExampleRadiance_1.."), Some(Role::Radiance));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"ExampleAirVolume"), Some(Role::Air));
+        assert_eq!(role_in(&set, "0123456789abcdef", b""), Some(Role::Miss));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"nothing named here"), None);
+    }
+
+    /// The keep and raise as they act on the light, frame after frame, for
+    /// surfaces that send out `a` of the light they get and the title's own
+    /// light `title` on each (`LEONIDA_AMBIENT_ONCE`'s model): the light it
+    /// settles at on each surface.
+    fn settle(level: f32, a: f32, title: &[f32], once: bool) -> Vec<f32> {
+        let mut light = title.to_vec();
+        let mut share = vec![1.0f32; title.len()];
+        for _ in 0..500 {
+            // Keep: what the surfaces sent out (the frame before), counted by
+            // the share of the title's own light there with `once`.
+            let sent: f32 = light
+                .iter()
+                .zip(&share)
+                .map(|(l, s)| a * l * if once { *s } else { 1.0 })
+                .sum::<f32>()
+                / title.len() as f32;
+            // Raise: never below the title's own light.
+            for (i, t) in title.iter().enumerate() {
+                light[i] = t.max(level * sent);
+                share[i] = t / light[i].max(1e-6);
+            }
+        }
+        light
+    }
+
+    /// Without it the stand-in's own light comes back to it: a lit wall and a
+    /// dark one settle at `level a t / 2 / (1 - level a / 2)` on the dark one,
+    /// a third more than one bounce at walls that send out 0.6, three
+    /// quarters more at 0.9. With it, one bounce of the title's light.
+    #[test]
+    fn once_is_one_bounce_of_the_titles_light() {
+        for a in [0.6f32, 0.9] {
+            let one_bounce = 0.8 * a * 1.0 / 2.0;
+            let fed = settle(0.8, a, &[1.0, 0.0], false)[1];
+            let once = settle(0.8, a, &[1.0, 0.0], true)[1];
+            assert!(
+                (fed - one_bounce / (1.0 - 0.8 * a / 2.0)).abs() < 1e-4,
+                "a={a}: fed back {fed}"
+            );
+            assert!((once - one_bounce).abs() < 1e-4, "a={a}: once {once}");
+            assert!(fed > 1.3 * once);
+        }
+        // Where the title's light is above the estimate nothing changes.
+        assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

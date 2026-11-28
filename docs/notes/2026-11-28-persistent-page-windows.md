@@ -1,90 +1,53 @@
-# P-4: reuse physical-page CPU windows under Wine
+# P-4: serialize overlapping physical-page writers
 
-DirectStorage decodes consecutive physical pages through `xmem::page_window`; other
-physical-page writes go through `write_physical`. Both previously created and destroyed
-a host section view on every request. These are CPU-side mappings, separate from the
-page aliases the title maps for its own addresses.
+Main at `47ed7c5` already keeps a section-wide CPU mapping for physical-page writes.
+`PageWindow::bytes` could expose overlapping mutable slices of that same mapping to
+concurrent DirectStorage workers, while `write_physical` could copy into a live window.
+This violates the exclusive-access requirement of Rust mutable slices. The runtime must
+exclude its own overlapping writers even though the title can access its separate aliases.
 
-With `LEONIDA_DSTORAGE_PERSISTENT_VIEW=1` on Wine, each allocation attempts one CPU view
-of its whole section. Wine already creates these sections committed and sparse; mapping
-them does not fill or touch every page. Windows production allocations retain their
-existing behavior. A failed whole-section view falls back to the existing per-request
-views. The `wine-page-windows` profile selects the switch; it is off by default.
+Each allocation now tracks active byte ranges in 64 independent, cache-line-aligned lock groups.
+Page numbers choose a group by hashing; multi-page requests acquire groups in ascending order
+to avoid lock-order cycles. Each group uses a mutex and condition variable. A
+`PageWindow` holds its range and its section until dropped. An overlapping writer waits;
+nonoverlapping ranges proceed independently, including separate textures within one 64 KiB
+page. Both kept and temporary views use the same exclusion. Copy writes use the same window
+path, one run at a time, and never retain a range while acquiring another. Acquisition holds
+neither the page table nor the title-mapping lock. DirectStorage releases its write window
+before publishing the bytes to the GPU side, including after a partial decode failure.
 
-A window holds its section alive through an `Arc`, including after its page numbers have
-been freed. A per-section bitmap and condition variable serialize overlapping page ranges;
-writers to disjoint pages can proceed together. Waiting releases the bitmap mutex and holds
-neither the page catalog nor title-mapping lock. `write_physical` acquires and releases each
-run separately, so it never retains a range while waiting for another one. DirectStorage's
-existing publication after a write or partial decode failure is unchanged, as are title
-aliases, `shown_at` byte ranges and GPU update notifications.
+The existing section-window optimization, commitment tracking, title alias mapping and
+write-publication ranges are retained. No new profile or switch is introduced: the existing
+`LEONIDA_SECTION_WINDOW=0` fallback remains available. This is a correctness repair for both
+paths, not a new FPS optimization. P-4's broader alias-mapping bottleneck remains open.
 
-This advances P-4 by removing host mapping work from physical-page writes. It does not
-batch `CopyPageMappingsBatchX` aliases or establish that the original streaming stalls
-are solved; P-4 remains open.
+## Regression coverage
 
-## Validation method
+Synthetic tests cover alias contents and exact publication ranges, a live window after page
+numbers are freed, forced whole-view failure, concurrent disjoint writers, and overlapping
+writers. The overlap test holds one window, verifies an overlapping operation waits, verifies
+a disjoint operation on the same page completes, then releases the first window and checks
+both contents. It covers direct windows and copy writes, both inside a page and across a page
+boundary, with kept and temporary mappings. Another test covers all 64 groups and verifies
+that zero-length windows never wait for a writer.
 
-Host: Core i9-14900KS, 64 GB RAM, Pop!_OS 22.04, Proton 11.0. The host has an RTX 5090
-32 GB with NVIDIA 580.173.02; synthetic tests have GPU, display, audio and network disabled.
-The benchmark has no resolution or game scene. Native Windows CI runs the same correctness
-tests with explicit small persistent allocations, regardless of the production Wine gate.
+On unmodified `47ed7c5` with only the new tests added, the overlap regression fails because
+the second operation completes before the first window is released. It does not deliberately
+race live Rust slice accesses to reproduce the defect.
 
-The ignored `physical_page_window_benchmark` uses 64 synthetic 64 KiB pages, warms them,
-then times 32,768 round-robin writes. The 1 KiB case begins 37 bytes into each page; the
-64 KiB case fills the page. Allocation and final byte verification through independent
-views are outside the timed region. Both binaries use the optimized `diag` profile,
-Rust 1.98.1 and the same benchmark code, with main pinned to `369106b`. Runs alternate
-baseline-first and candidate-first on CPU 2. This isolates view overhead; it does not time
-disk reads, decompression, GPU uploads or frames.
+## Validation scope
 
-The memory tests cover alias contents and exact published ranges, freeing page numbers
-while retaining a window, forced whole-view failure, eight concurrent disjoint writers,
-and an overlapping writer waiting while an independent page remains writable. Existing
-tests cover range validation, cross-allocation writes and mapping behavior. The complete
-memory suite passes with the production switch both on and off under Proton.
+Local synthetic checks use a GPU-, display-, audio- and network-disabled Proton 11.0 prefix
+on a Core i9-14900KS, 64 GB, Pop!_OS 22.04 host. The host has an RTX 5090 32 GB and NVIDIA
+580.173.02; these tests have no resolution or game scene. Native Windows CI exercises the
+same regressions. All data is generated by tests; no game files are used.
 
-## CPU measurements
+The newly merged renderer was not played for this memory-exclusion repair. Its 3D picture,
+loading time and gameplay FPS are unmeasured here. No earlier game's captures or measurements
+are evidence for this base.
 
-Six alternating pairs, with our game test and compiler stopped during measurement; milliseconds for the
-whole 32,768-write loop, including page lookup, window creation/drop and filling the bytes:
-
-| Write size | Main median (range) | Persistent median (range) | Median speedup |
-|---|---:|---:|---:|
-| 1 KiB | 326.819 (325.634-343.148) | 3.880 (3.835-3.950) | 84.2x |
-| 64 KiB | 607.776 (605.043-626.071) | 43.673 (43.620-43.768) | 13.9x |
-
-A candidate run with the switch off took 330.340 and 607.659 ms respectively, consistent
-with retaining the original path. Every run verified the final bytes through independent
-views. These are warm synthetic CPU measurements on one host, not a throughput guarantee
-for cold streaming or an FPS gain.
-
-Local Proton validation passed all 20 memory tests and all 16 DirectStorage tests with the
-switch on, then again with it off. Windows CI at `76144d2` passed 839 tests (20 ignored),
-including all five new persistent-window regressions, both default and all-features Clippy,
-and the asset policy. The ignored benchmark is intended for explicit performance runs.
-
-## Bounded game checks and limits
-
-One six-minute run of main and one of the candidate, offline, using the same local assets
-and copies of the same saved prefix/cache state: Series X, RTX 5090, NVIDIA 580.173.02,
-Proton 11.0 and the same existing custom vkd3d-proton compatibility build. The private Linux
-harness uses a hidden 3840 x 2160 test display, a silent audio sink and diagnostics captures;
-Vulkan validation was off in both runs. This was not `scripts/measure-run.ps1` on Windows.
-The baseline controller was stopped at 360 seconds; the candidate reached its 360-second
-limit. Neither exit is a game crash. Neither run reached a completed 3D-world capture.
-
-| Observation | Main | Candidate |
-|---|---:|---:|
-| Mapping failures | 0 | 0 |
-| Device-removed errors | 0 | 0 |
-| New or modified crash reports | 0 | 0 |
-| Captured frames | 62 | 67 |
-| Maximum sampled draws per frame | 22 | 28 |
-| Whole-section CPU views reported available | Not enabled | 3 |
-
-The captures show loading artwork and fades in both builds. They do not validate 3D
-rendering or establish a frame-rate gain. Differences in capture/draw counts are not
-performance evidence; there was only one bounded pair and no matched gameplay scene.
-The option stays off by default pending sustained streaming/gameplay and other-host tests.
-All test processes and silent audio sinks were removed; host display power state was unchanged.
+Local default-mode tests pass: 28 memory tests and 18 DirectStorage tests (one ignored
+benchmark in each suite). All six new regressions also pass with `LEONIDA_SECTION_WINDOW=0`.
+The full memory suite in that mode has two existing lazy-mapping test failures; each was
+reproduced separately on `47ed7c5` without this fix. Those tests require the feature that the
+switch disables. The DirectStorage suite passes in fallback mode too.

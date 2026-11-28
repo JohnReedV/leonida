@@ -212,7 +212,10 @@ And it follows these rules:
   vendor's card to check before it is turned on by default.
 - Anything that leaves console work out to gain speed (ray tracing off, effects dropped, the 30 fps interval
   lifted) goes behind a `LEONIDA_*` switch, off by default, in an opt-in profile.
-- Leave out downloaders, telemetry, anything that reaches the network, and Python files.
+- Leave out telemetry, anything in the title's process that reaches the network, and Python files. Third-party
+  files a feature needs (DLSS, FSR 3, MFG Unlocker) come only from a script that asks first, with no as the
+  default, fetches from the official release and checks the hash or the vendor's signature. Leave out every
+  other downloader.
 - Leave out other forks' launchers and in-game menus. Ours are the launcher in
   [ProjectLeonidaL/Leonida-launcher](https://github.com/ProjectLeonidaL/Leonida-launcher) and our own F1 menu (U-11).
 - The F1 menu is the one overlay in this tree: it lets players change settings while they play. It never reaches

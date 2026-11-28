@@ -27,6 +27,10 @@ that was wrong, the value read back.
 
 ## First: a frame shot
 
+**Not on this build yet.** The gpu crate that came with UP-5 has no frame shots (TODO C-8), and
+`scripts/shot-run.ps1` stops with that message. Until they are back, go straight to a RenderDoc capture
+below, or take pictures of whole frames with `scripts/measure-run.ps1` (`LEONIDA_CAPTURE`).
+
 The layer can take a frame apart itself, with no outside tool on the device (`crates/leonida-gpu/src/shot.rs`).
 RenderDoc wraps the host device and hooks the process: the notes in that file record a run that ended
 ten seconds in under a wrapped device, and while RenderDoc is loaded the driver's pipeline library is
