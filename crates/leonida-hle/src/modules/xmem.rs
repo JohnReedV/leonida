@@ -1266,6 +1266,34 @@ mod tests {
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
 
+    #[test]
+    fn consecutive_pages_replace_fragmented_views() {
+        let pages = allocate(3);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        // Scatter first: each page occupies a separate host placeholder.
+        let addresses = [a, a.wrapping_byte_add(PAGE), a.wrapping_byte_add(2 * PAGE)];
+        assert_eq!(XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()), 1);
+        assert!(write_physical(&pages, 0, &[11]));
+        assert!(write_physical(&pages, PAGE, &[22]));
+        assert!(write_physical(&pages, 2 * PAGE, &[33]));
+        // A contiguous request must work after earlier mapping fragmentation.
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        for (at, expected) in addresses.into_iter().zip([11, 22, 33]) {
+            assert_eq!(query(at).host.State, MEM_COMMIT);
+            // SAFETY: the successful mapping above committed all three pages.
+            assert_eq!(unsafe { at.cast::<u8>().read() }, expected);
+        }
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
     /// A thread that reads a mapped page in place, as the GPU side reads a
     /// texture, never meets the moment in which the runtime has taken the
     /// page's view away to map it again: mapping the same pages at the same
