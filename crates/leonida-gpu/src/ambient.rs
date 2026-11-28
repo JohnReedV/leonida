@@ -2,7 +2,7 @@
 //!
 //! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
 //! the title's rays find nothing. Its program that resolves the diffuse light
-//! of its screen probes (`CS_ScreenProbes_TemporalResolve_*`) then leaves the
+//! of its screen probes then leaves the
 //! sky's light outdoors, nothing indoors (walls are black where no lamp or
 //! sun reaches) and, in blocks of the picture's tiles, what the probes'
 //! memory held. Right after that program the light is raised to an estimate
@@ -13,8 +13,8 @@
 //! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
 //! scene's depth. The estimate here is worked out from the frame instead, so
 //! it follows the hour, the room and its lamps by itself: the light the
-//! visible surfaces send out (the title keeps it for its own screen traces:
-//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
+//! visible surfaces send out (the title keeps it for its own screen traces,
+//! the frame before) is averaged in 64x36
 //! cells, and every point gets the mean of the cells weighted by the share of
 //! its surroundings they cover, as a directional value (first-order harmonics
 //! at 160x90 points, taken between them by depth).
@@ -23,10 +23,14 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
-//! `LEONIDA_AMBIENT`:
-//! - unset or `0`/`off`: the title's own output.
-//! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! shortcut: an estimate from what is on screen in place of the light the
+//! console's rays bring; it goes once the structure builder runs on every card.
+//!
+//! `LEONIDA_AMBIENT=1` turns it on, with the full estimate. Anything else is
+//! off and leaves the title's own output. Read only when it is `1`:
+//! - `LEONIDA_AMBIENT_SHARE=<n>`: that share of the estimate (unset: 1).
+//! - `LEONIDA_AMBIENT_CONSTANT=<n>`: the constant mode instead, as beloooo's
+//!   fork has it; it wins over the share.
 //!
 //! `LEONIDA_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `LEONIDA_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -37,14 +41,17 @@
 //! bounds what the air scatters by a multiple of the light around.
 //!
 //! Reflections are traced too, at half the picture's size: rays the
-//! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
+//! title's screen-space march resolves take the
 //! light seen on screen; the others go to the structures, find nothing, and
-//! `CS_RayMiss` gives each the sky's light from the sky's cube maps (in a
+//! the miss program gives each the sky's light from the sky's cube maps (in a
 //! cutscene frame, capture haze2: 10 to 30 against 0.01 to 0.1 for the room
 //! the eyes and floors are in, and blue). `LEONIDA_AMBIENT_SPECULAR` puts in,
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! Which of the title's programs these are is not in this code: the user
+//! names them at run time ([`programs`]; sanchaton's way of naming them).
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -66,32 +73,95 @@ pub(crate) enum Role {
     /// that writes that volume before it is summed up along the view).
     Air,
     /// Gives the reflection rays that found nothing the sky's light
-    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+    /// (the reflections' miss program, not the volumetric one nor the
+    /// screen probes').
     Miss,
 }
 
-/// The program's part in this, by its name in the container.
-pub(crate) fn role(container: &[u8]) -> Option<Role> {
-    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
-        Some(Role::Resolve)
-    } else if has(b"CS_CacheScreenSpaceRadiance") {
-        Some(Role::Radiance)
-    } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
-        Some(Role::Air)
-    } else if is_miss(container) {
-        Some(Role::Miss)
-    } else {
-        None
-    }
+/// How a program is named in `LEONIDA_AMBIENT_PROGRAMS`.
+#[derive(Clone, PartialEq, Debug)]
+enum Named {
+    /// The 16 hex digits of its shader hash, as the log prints it.
+    Hash(String),
+    /// Bytes its container holds (its name, for builds whose hashes differ).
+    Text(Vec<u8>),
 }
 
-/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_RayMiss_";
-    container.windows(NAME.len() + 9).any(|w| {
-        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+fn parse_programs(set: &str) -> Vec<(Role, Named)> {
+    set.split([',', ';'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let parsed = entry.split_once(':').and_then(|(role, name)| {
+                let role = match role.trim().to_ascii_lowercase().as_str() {
+                    "resolve" => Role::Resolve,
+                    "radiance" => Role::Radiance,
+                    "air" => Role::Air,
+                    "miss" => Role::Miss,
+                    _ => return None,
+                };
+                let name = name.trim();
+                let named = if name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Named::Hash(name.to_ascii_lowercase())
+                } else if name.len() >= 8 {
+                    Named::Text(name.as_bytes().to_vec())
+                } else {
+                    return None;
+                };
+                Some((role, named))
+            });
+            if parsed.is_none() {
+                // Not the entry itself: it may hold a name from the title.
+                tracing::warn!(
+                    "LEONIDA_AMBIENT_PROGRAMS left an entry out: it expects resolve:, radiance:, \
+                     air: or miss: and a 16-digit shader hash or a name of 8 characters or more"
+                );
+            }
+            parsed
+        })
+        .collect()
+}
+
+/// `LEONIDA_AMBIENT_PROGRAMS=<role>:<program>,...`: the title's programs the
+/// stand-in follows. A role is `resolve` (the program that resolves the
+/// diffuse light of the screen probes), `radiance` (the one that keeps the
+/// light visible surfaces send out, for the title's screen traces), `air`
+/// (the last one that writes the light the air scatters) or `miss` (the
+/// reflections' miss program). A program is its 16-digit shader hash as the
+/// "first bind" lines print it, or a name its container holds. A role may be
+/// named more than once (variants).
+fn programs() -> &'static [(Role, Named)] {
+    static SET: OnceLock<Vec<(Role, Named)>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = parse_programs(&std::env::var("LEONIDA_AMBIENT_PROGRAMS").unwrap_or_default());
+        if set.is_empty() {
+            tracing::warn!(
+                "a stand-in is on but LEONIDA_AMBIENT_PROGRAMS names no programs, so it does \
+                 nothing (docs/notes/2026-11-27-ambient-estimate.md)"
+            );
+        }
+        set
     })
+}
+
+fn role_in(programs: &[(Role, Named)], hash: &str, container: &[u8]) -> Option<Role> {
+    let has = |text: &[u8]| container.windows(text.len()).any(|w| w == text);
+    programs
+        .iter()
+        .find(|(_, named)| match named {
+            Named::Hash(h) => h == hash,
+            Named::Text(text) => has(text),
+        })
+        .map(|&(role, _)| role)
+}
+
+/// The part a compute program with shader hash `hash` has in this; asked
+/// once per container, and only with a stand-in on.
+pub(crate) fn role(hash: &str, container: &[u8]) -> Option<Role> {
+    if set() == Set::Off && specular().is_none() {
+        return None;
+    }
+    role_in(programs(), hash, container)
 }
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
@@ -118,18 +188,32 @@ enum Set {
     Constant(f32),
 }
 
-fn parse(set: &str) -> Set {
-    let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+/// The switch turns it on only when it is `1`, as the other switches do; the share and the
+/// constant (which wins over the share) are read only then. `var` looks a variable up.
+fn parse(var: impl Fn(&str) -> Option<String>) -> Set {
+    if var("LEONIDA_AMBIENT").as_deref() != Some("1") {
+        return Set::Off;
+    }
+    let number = |t: String| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    match (var("LEONIDA_AMBIENT_CONSTANT"), var("LEONIDA_AMBIENT_SHARE")) {
+        (Some(level), _) => number(level).map_or(Set::Off, Set::Constant),
+        (None, Some(share)) => number(share).map_or(Set::Off, Set::Estimate),
+        (None, None) => Set::Estimate(1.0),
     }
 }
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("LEONIDA_AMBIENT").unwrap_or_default()))
+    *SET.get_or_init(|| {
+        let set = parse(|name| std::env::var(name).ok());
+        if set == Set::Off && std::env::var("LEONIDA_AMBIENT").as_deref() == Ok("1") {
+            tracing::warn!(
+                "LEONIDA_AMBIENT is on but LEONIDA_AMBIENT_SHARE or LEONIDA_AMBIENT_CONSTANT is \
+                 not a positive number, so the stand-in stays off"
+            );
+        }
+        set
+    })
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
@@ -663,8 +747,8 @@ pub(crate) fn note_miss(note: MissNote) {
     let Specular { share, sky } = specular().unwrap_or(Specular { share: 0.0, sky: 0.0 });
     tracing::info!(
         "a stand-in for reflections (LEONIDA_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
-         {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         {} frames, {} dispatches of the miss program followed (surfaces: {}), each by an estimate along \
+         the reflected direction put in right after it (before the screen-space resolve); {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
@@ -774,12 +858,33 @@ mod tests {
 
     #[test]
     fn settings() {
-        assert_eq!(parse(""), Set::Off);
-        assert_eq!(parse("off"), Set::Off);
-        assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
-        assert_eq!(parse("constant:nan"), Set::Off);
+        let with = |on: Option<&str>, share: Option<&str>, constant: Option<&str>| {
+            parse(|name| {
+                match name {
+                    "LEONIDA_AMBIENT" => on,
+                    "LEONIDA_AMBIENT_SHARE" => share,
+                    "LEONIDA_AMBIENT_CONSTANT" => constant,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert_eq!(with(None, None, None), Set::Off);
+        // Only "1" turns it on, as with the other switches.
+        for not_one in ["", "0", "off", "true", "yes", "0.8", "2", " 1", "constant:0.3"] {
+            assert_eq!(with(Some(not_one), None, None), Set::Off, "{not_one:?}");
+        }
+        assert_eq!(with(Some("1"), None, None), Set::Estimate(1.0));
+        assert_eq!(with(Some("1"), Some("0.8"), None), Set::Estimate(0.8));
+        assert_eq!(with(Some("1"), None, Some("0.3")), Set::Constant(0.3));
+        assert_eq!(with(Some("1"), Some("0.8"), Some("0.3")), Set::Constant(0.3));
+        assert_eq!(with(Some("1"), None, Some("nan")), Set::Off);
+        // Without the switch the share and the constant are not even read.
+        let off = |name: &str| match name {
+            "LEONIDA_AMBIENT" => Some("0".to_owned()),
+            _ => panic!("{name} read with the switch off"),
+        };
+        assert_eq!(parse(off), Set::Off);
     }
 
     #[test]
@@ -793,15 +898,19 @@ mod tests {
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
     }
 
+    /// Made-up hashes and names: none of the title's are in this code.
     #[test]
-    fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
-        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"CS_TemporalResolve"), None);
-        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
-        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
-        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+    fn roles_by_the_names_given_at_run_time() {
+        let set = parse_programs(
+            "resolve:aaaabbbbccccdddd; radiance:ExampleRadiance, air:ExampleAirVolume;\
+             miss:0123456789ABCDEF, bogus:ExampleOther, miss:short",
+        );
+        assert_eq!(set.len(), 4);
+        assert_eq!(role_in(&set, "aaaabbbbccccdddd", b""), Some(Role::Resolve));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"..ExampleRadiance_1.."), Some(Role::Radiance));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"ExampleAirVolume"), Some(Role::Air));
+        assert_eq!(role_in(&set, "0123456789abcdef", b""), Some(Role::Miss));
+        assert_eq!(role_in(&set, "ffffffffffffffff", b"nothing named here"), None);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
