@@ -320,6 +320,10 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    ready_as(p, compute_waits())
+}
+
+fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -331,9 +335,50 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.graphics.is_none() && compute_waits {
+            // Made here, or waited for while a worker makes it.
+            #[cfg(feature = "diagnostics")]
+            let started = Instant::now();
+            p.make();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::PipelineWaitUs,
+                started.elapsed().as_micros() as u64,
+            );
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a dispatch waits for its compute pipeline until it is made, past
+/// the frame's budget ([`wait_budget`]) and the cap ([`wait_cap_ms`]); a draw
+/// still waits within them and is dropped while its pipeline is not there.
+///
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: the title runs some compute passes once, when a scene changes,
+/// and what they leave is read for as long as the scene lasts. A compute
+/// program met for the first time took 4.4 s to make on a 16 GB machine; its
+/// one dispatch was dropped after the half second of budget, and the room
+/// before stayed blended over the picture for minutes (VIctory-NVIDIA
+/// 8d5f456f, from fxceless/victory-fork a42b627). The pipeline library has
+/// it on the next run. A making that took longer than the title's 30 s
+/// watchdog would trip it, so it stays off unless
+/// `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (upstream has it on).
+fn compute_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compute_wait(std::env::var_os("LEONIDA_PIPELINE_COMPUTE_WAIT").as_deref());
+        if on {
+            tracing::info!("dispatches wait for their compute pipelines until made");
+        }
+        on
+    })
+}
+
+fn parse_compute_wait(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -760,8 +805,33 @@ mod tests {
         let p = Arc::new(p);
 
         assert!(!super::super::library::wanted_early(&p.key));
-        assert!(ready(&p).is_none());
+        assert!(ready_as(&p, false).is_none());
         assert!(p.made.get().is_none());
+        assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn the_compute_wait_is_off_unless_one() {
+        use std::ffi::OsStr;
+        assert!(!parse_compute_wait(None));
+        assert!(!parse_compute_wait(Some(OsStr::new(""))));
+        assert!(!parse_compute_wait(Some(OsStr::new("0"))));
+        assert!(!parse_compute_wait(Some(OsStr::new("yes"))));
+        assert!(parse_compute_wait(Some(OsStr::new("1"))));
+    }
+
+    /// With the compute wait on, a compute pipeline a worker has taken but not
+    /// finished is made on the asking thread: its dispatch is not dropped
+    /// (VIctory-NVIDIA 923e38cc).
+    #[test]
+    fn a_pending_compute_pipeline_is_made_at_once_when_asked() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "pending-compute-pipeline-test".to_owned();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        assert!(ready_as(&p, true).is_none());
+        assert!(matches!(p.made.get(), Some(None)));
         assert!(super::super::library::wanted_early(&p.key));
     }
 
