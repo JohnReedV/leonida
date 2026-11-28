@@ -1031,10 +1031,16 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        // The host wrote the texture (a bake's copy into it) after this list
-        // was recorded, on another recording thread: its title memory holds
-        // what it held before, often another texture's bytes, and copying it
-        // over the host's contents would leave them there for good.
+        // A host copy into the texture (a bake's) was recorded after this
+        // list, on another recording thread: its title memory holds what it
+        // held before, often another texture's bytes, and copying it over
+        // the host's contents would leave them there for good.
+        // shortcut: host writes are marked when the copy is recorded, not
+        // when its list is submitted, so a list submitted before the copy
+        // loses its upload too. Its draws then sample the host copy as it
+        // was, never filled on a first upload, where the console's sample
+        // the texture as it was before the copy. Marking host writes at the
+        // copy list's submission would tell the two apart.
         if left_out_at_submission(prelude_recheck(), self.resource) {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
