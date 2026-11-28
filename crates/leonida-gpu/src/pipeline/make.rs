@@ -47,7 +47,7 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
-    /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
+    /// Why this pipeline is intentionally skipped (a switch names it).
     left_out: Option<&'static str>,
 }
 
@@ -55,6 +55,25 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
         .iter()
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Names of compute programs whose pipelines are left out in every build
+/// (`LEONIDA_LEAVE_OUT_NAMES=<name>[,..]`, off by default): text a program's
+/// container holds, 8 characters or more. Which programs these are is not in
+/// this code: a player names them in a local profile, for example the
+/// programs that shade ray-tracing hits while the structure builder is off,
+/// which shade nothing then and clog the cold compiler queue.
+fn leave_out_names() -> &'static [Vec<u8>] {
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| parse_names(&std::env::var("LEONIDA_LEAVE_OUT_NAMES").unwrap_or_default()))
+}
+
+fn parse_names(set: &str) -> Vec<Vec<u8>> {
+    set.split(',')
+        .map(str::trim)
+        .filter(|name| name.len() >= 8)
+        .map(|name| name.as_bytes().to_vec())
+        .collect()
 }
 
 /// Shader hashes whose pipelines are left out in every build
@@ -102,30 +121,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (LEONIDA_WATER_LIGHT=0)");
     }
-    static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
-    let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return false;
-        }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
-        // clogging the cold compiler queue; skip unless LEONIDA_RT_RESOLVE=1.
-        std::env::var_os("LEONIDA_RT_RESOLVE").is_none_or(|v| v == "0")
-    });
-    if skip_rt && named(shaders, b"CS_RaytracingResolve") {
-        return Some("shades ray-tracing hits without BVH, left out");
-    }
-    // The screen probes' ray activation runs without the structure builder
-    // too: left out, the probes kept stale values and surfaces lit mostly by
-    // them took a magenta or violet cast (papers on a wall, irises), at no
-    // frame-rate gain (bisected and measured by a tester, issue #2 of the
-    // public repository, 2026-11-27). `LEONIDA_ACTIVATE_RAYS=0`: left out,
-    // as before.
-    static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate =
-        *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("LEONIDA_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
-    if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
-        return Some("ray activation shader without BVH, left out");
+    if leave_out_names().iter().any(|name| named(shaders, name)) {
+        return Some("named in LEONIDA_LEAVE_OUT_NAMES, left out");
     }
     None
 }
@@ -634,6 +631,16 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made-up names: none of the title's are in this code.
+    #[test]
+    fn left_out_names_are_eight_characters_or_more() {
+        assert!(parse_names("").is_empty());
+        assert_eq!(
+            parse_names(" ExampleProgramA , short, ExampleProgramB,"),
+            [b"ExampleProgramA".to_vec(), b"ExampleProgramB".to_vec()]
+        );
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
