@@ -80,9 +80,31 @@ contracts and cache handling also received independent source review. The earlie
 authored disabled programs matched the base bytecode; four enabled/disabled conversions
 passed SPIR-V validation. The final disabled corpus completed in both cache scopes:
 all 25,754 emitted blobs were byte-identical to the baseline, and all 25,953 explicit
-outcomes matched. The enabled corpus was stopped at the user's request after processing
-more than 23,000 containers in its first scope; its final result and second scope are
-unverified. Recovery of every rejection found in the preceding revision is not claimed.
+outcomes matched.
+
+The enabled `translate --list --validate --jobs 4` scan completed in both input scopes
+on 2026-11-28, using the same pinned executable, SDK validator, Wine runtime and input
+inventory as the disabled scan. GPU, display, audio and network access were disabled.
+The publication branch differs from the tested `24faeaa` only in TODO/documentation.
+
+| Scope / measure | Baseline | Final OFF | Final ON |
+|---|---:|---:|---:|
+| Main: explicit program outcomes | 25,941 | 25,941 | 25,941 |
+| Main: emitted shaders | 25,742 | 25,742 | 25,742 |
+| Main: SDK-validated shaders | 25,671 | 25,671 | 25,671 |
+| Main: existing SDK rejections | 71 | 71 | 71 |
+| Executable: explicit program outcomes | 12 | 12 | 12 |
+| Executable: emitted / SDK-validated shaders | 12 / 12 | 12 / 12 | 12 / 12 |
+
+Baseline to OFF remains byte-identical with zero changed outcomes in both scopes.
+OFF to ON changes 1,469 main-scope shaders (249 pixel, 1,203 compute, 17 mesh),
+all validated in both modes. The executable scope has zero byte changes. Neither
+scope adds an emission refusal, SDK rejection or lost validation; all explicit
+outcomes match. All 477 compute programs rejected by the preceding typed-store
+revision now validate. The existing refusals are unchanged; this is not a claim
+that the complete corpus is validation-clean. Both private scan prefixes and
+supervisors exited, and the sealed comparator passed. No game data is published.
+
 Linux-native workspace/GPU tests encounter the same Windows-only reference errors as the
 exact base; compilation and focused tests are not full workspace test execution.
 
@@ -100,9 +122,9 @@ performance comparison.
 Both short runs completed without a GPU fault and their test resources were retired.
 Pre-existing game validation findings remained. A longer unmodified-main run previously
 hit a GPU timeout, so the repository's full world-600/world-1000 protocol and long-session
-stability remain unverified. The user requested all further tests stop. Dynamically
+stability remain unverified. No additional gameplay run was made for this review response. Dynamically
 selected descriptors and mirrored tables remain outside this correction's scope.
-No gameplay frame-rate gain or fix for the visible artifacts is claimed. R-9 and the
+No gameplay frame-rate gain or fix for the visible artifacts is claimed. R-11, R-9 and the
 other rendering TODO rows remain open.
 
 No existing TODO row is closed by this narrowly scoped fix. All programs and values in
