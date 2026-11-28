@@ -46,7 +46,7 @@ memory suite passes with the production switch both on and off under Proton.
 
 ## CPU measurements
 
-Six alternating pairs, no game or build running during measurement; milliseconds for the
+Six alternating pairs, with our game test and compiler stopped during measurement; milliseconds for the
 whole 32,768-write loop, including page lookup, window creation/drop and filling the bytes:
 
 | Write size | Main median (range) | Persistent median (range) | Median speedup |
@@ -63,3 +63,28 @@ Local Proton validation passed all 20 memory tests and all 16 DirectStorage test
 switch on, then again with it off. Windows CI at `76144d2` passed 839 tests (20 ignored),
 including all five new persistent-window regressions, both default and all-features Clippy,
 and the asset policy. The ignored benchmark is intended for explicit performance runs.
+
+## Bounded game checks and limits
+
+One six-minute run of main and one of the candidate, offline, using the same local assets
+and copies of the same saved prefix/cache state: Series X, RTX 5090, NVIDIA 580.173.02,
+Proton 11.0 and the same existing custom vkd3d-proton compatibility build. The private Linux
+harness uses a hidden 3840 x 2160 test display, a silent audio sink and diagnostics captures;
+Vulkan validation was off in both runs. This was not `scripts/measure-run.ps1` on Windows.
+The baseline controller was stopped at 360 seconds; the candidate reached its 360-second
+limit. Neither exit is a game crash. Neither run reached a completed 3D-world capture.
+
+| Observation | Main | Candidate |
+|---|---:|---:|
+| Mapping failures | 0 | 0 |
+| Device-removed errors | 0 | 0 |
+| New or modified crash reports | 0 | 0 |
+| Captured frames | 62 | 67 |
+| Maximum sampled draws per frame | 22 | 28 |
+| Whole-section CPU views reported available | Not enabled | 3 |
+
+The captures show loading artwork and fades in both builds. They do not validate 3D
+rendering or establish a frame-rate gain. Differences in capture/draw counts are not
+performance evidence; there was only one bounded pair and no matched gameplay scene.
+The option stays off by default pending sustained streaming/gameplay and other-host tests.
+All test processes and silent audio sinks were removed; host display power state was unchanged.
