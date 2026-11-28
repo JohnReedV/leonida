@@ -1,6 +1,6 @@
 # R-8: contiguous mappings after fragmented placeholders
 
-A synthetic reproduction on `369106b` maps three physical pages separately, then
+A synthetic reproduction on current main `47ed7c5` maps three physical pages separately, then
 asks `XMemMapPhysicalPages` to map the same three pages as one consecutive run.
 The second request returns null and leaves the destination reserved instead of
 mapped. Each old view becomes its own placeholder when unmapped; splitting does
@@ -11,8 +11,10 @@ Windows requires a replacement view to match one placeholder exactly
 Combining placeholders requires their exact combined extent
 ([VirtualFree](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualfree)).
 The recovery path splits any outside reserved fringes, joins the destination
-placeholders, and retries the mapping once. It runs only after a multi-page host
-mapping fails. Successful mappings retain the existing host calls. The physical
+placeholders, and retries the mapping once. The eager mapping path invokes recovery only after a multi-page host mapping fails.
+The lazy mapping path invokes it only after the existing exact-placeholder check
+fails. Successful mappings retain their existing host calls. Intersecting advisory
+hole entries are invalidated before a split or join, including partial failures. The physical
 mapping lock and reader protection remain held through recovery and publication;
 source pages, neighboring mappings and reserved address space are preserved.
 
@@ -31,7 +33,9 @@ GPU, resolution and scene are not applicable to these CPU memory tests.
 - A second reproduction cuts through reserved holes on both sides of an existing
   view. Exact-range joining alone fails; splitting the two boundary placeholders
   first makes it pass while preserving the outside mapped bytes and reserved holes.
-- All 17 xmem tests pass, including physical alias contents, unknown-page prefix
+- Both regressions fail on current main without the fix. Both pass with the fix
+  for eager and lazy mappings; lazy views are touched before checking residency.
+- All 24 xmem tests pass (one benchmark ignored), including physical alias contents, unknown-page prefix
   behavior, retained section lifetime and 2,000 remaps with a protected reader.
 
 Windows CI on `041262b` and `76e4700` passed the full workspace tests and both default and

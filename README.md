@@ -236,6 +236,112 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
+#### VIctory-NVIDIA's settings (`nvidia-swap`, NVIDIA cards, off by default)
+
+The `nvidia-swap` profile turns on the speed switches trustno1-coder/VIctory-NVIDIA uses. On one
+RTX 3080 12 GB it gave 12.5 fps in play and 12.3 fps in the opening cutscene, against 9.2 and 3.4
+fps for `base` alone ([the note](docs/notes/2026-11-28-nvidia-base.md)). No other card was
+measured. It leaves out two shaders (decal heap tidying and heat haze), so the picture is not
+quite the console's.
+
+1. Open `leonida.toml` in Notepad (beside `leonida.exe` in a ready-made build, in the checkout
+   when you build it yourself).
+2. Add these two lines at the end, or, if it already has a `[graphics]` section, add
+   `"nvidia-swap"` to its `profiles` line:
+
+   ```toml
+   [graphics]
+   profiles = ["nvidia-swap"]
+   ```
+
+3. Save and start the game as usual. To turn it off, remove `"nvidia-swap"` again.
+
+#### DLSS Super Resolution (NVIDIA RTX, experimental, off by default)
+
+DLSS can do the game's upscaling instead of its own FidelityFX upscaler. It ran on one RTX 3080
+only together with frame generation (below); on its own nothing was measured, so treat it as
+something to try. NVIDIA's files are not part of this
+repository; you download them once yourself:
+
+1. Run `scripts\get-nvidia-dlss.ps1` in PowerShell. It shows what it will get (NVIDIA Streamline
+   from github.com/NVIDIA-RTX/Streamline, about 70 MB) and where it puts it (your Leonida data
+   folder, outside this checkout), asks before downloading, and deletes any file NVIDIA did not
+   sign. `leonida run` with DLSS on also offers this once (Enter alone means no); the game
+   itself never goes online.
+2. Run `leonida dlss-check --device` to see whether the files load and your card offers DLSS.
+3. Turn it on with the `dlss` profile (quality mode):
+
+   ```toml
+   [graphics]
+   profiles = ["dlss"]
+   ```
+
+   or with `LEONIDA_DLSS=quality` (also `balanced`, `performance`, `dlaa` or `off`).
+
+To turn it off, remove `"dlss"` from the `profiles` line (or unset `LEONIDA_DLSS`). Without the
+switch nothing changes and no NVIDIA file is opened. If something is missing (the files, a valid
+NVIDIA signature, DLSS on your card), the game keeps its own upscaling and says why at start. If
+the picture stops updating with DLSS on, close the game and turn it off. See
+[the note](docs/notes/2026-11-27-dlss-super-resolution.md) for details and limits.
+
+#### DLSS Frame Generation (NVIDIA RTX 40 and 50, experimental, off by default)
+
+On an RTX 40 or 50 card DLSS can also show generated frames between the game's own (2x; up to 6x
+on an RTX 50). It needs DLSS upscaling on, and it has not been run in the game by anyone yet.
+Older cards (RTX 20 and 30) don't have it, and the game then says so at start and runs as before.
+
+1. Run `scripts\get-nvidia-dlss.ps1` again if you got the DLSS files before: it now also fetches
+   frame generation's four files.
+2. Run `leonida dlss-check --present` to see whether your card offers it. It opens a window for
+   three seconds and says how many frames frame generation showed.
+3. Turn it on with the `dlss-framegen` profile (DLSS quality mode and frame generation 2x):
+
+   ```toml
+   [graphics]
+   profiles = ["dlss-framegen"]
+   ```
+
+Turn on Windows' hardware-accelerated GPU scheduling first (Settings > System > Display >
+Graphics > Change default graphics settings); frame generation needs it, and the `base`
+profile's `LEONIDA_ASYNC_SUBMIT=1` (or `LEONIDA_THIN=1`). More frames per rendered one:
+`LEONIDA_FRAMEGEN_X=3` (2 to 6), or `F1`, Frame generation, while the game runs. To turn it off, remove `"dlss-framegen"` from the
+`profiles` line. Frame generation holds one frame back, so it feels best when the game already
+runs at 60 fps or more. See [the note](docs/notes/2026-11-27-frame-generation.md).
+
+#### AMD FSR 3 frame generation (other cards with DLSS, experimental, off by default)
+
+On an RTX 20 or 30 card the `dlss-framegen` profile uses AMD FSR 3 frame generation instead (2x
+at most). It also needs DLSS upscaling on. On one RTX 3080 with `nvidia-swap` it showed about 24
+fps from 11.9 rendered, and ran without a crash for 450 s. The two profiles go together as
+`profiles = ["nvidia-swap", "dlss-framegen"]`.
+
+1. Run `scripts\get-amd-fsr.ps1` in PowerShell. It shows what it will get (two DLLs of AMD's
+   FidelityFX SDK v2.4.0, from AMD's GitHub, and AMD's licence) and asks first. It checks each
+   file's SHA-256 and AMD's signature and puts them in the data folder, outside this checkout.
+   `leonida run` with the profile on also offers this once (Enter alone means no).
+2. Turn it on with the same `dlss-framegen` profile.
+
+The start shows a `frame gen` line saying which frame generation is used. To use FSR 3 without
+the profile, set `LEONIDA_DLSS=quality` and `LEONIDA_FSR_FRAMEGEN=1`. To turn it off, remove the
+profile, or set `LEONIDA_FSR_FRAMEGEN=0`.
+
+#### MFG Unlocker (someone else's mod, RTX 20 and 30, off by default)
+
+[MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) is someone else's mod (MIT licence) that
+lets DLSS Frame Generation run on RTX 20 and 30 cards. NVIDIA does not support that, it is not
+part of Leonida Legacy, and nobody has tried it with this game. You can try it if you want:
+
+1. Use the `dlss-framegen` profile as above.
+2. Answer `y` when the start asks `Turn MFG Unlocker on? [y/N]` (asked once, on RTX 20 and 30
+   cards only; Enter alone means no), or turn MFG UNLOCKER on in the Leonida launcher.
+3. The next start downloads it from the mod's own GitHub release (v1.7.2, about 5 MB, checked
+   against the SHA-256 its author published) into `%LOCALAPPDATA%\leonida\mfg-unlocker`, with
+   its licence, and loads it. `scripts\get-mfg-unlocker.ps1` does the download by hand.
+
+If the game crashes or frame generation fails, turn it off: MFG UNLOCKER, OFF in the Leonida
+launcher (or `LEONIDA_MFG_UNLOCKER=0`), and start again. The mod writes its own `RTXMFG-...` files beside
+`leonida.exe`. Details: [the note](docs/notes/2026-11-27-frame-generation.md#mfg-unlocker-someone-elses-mod).
+
 Environment overrides take precedence over TOML settings, which take precedence over profiles. For example,
 an explicit `LEONIDA_QUEUE2=0` still wins. `LEONIDA_PROFILE` overrides the profile list, except the existing
 diagnostics value `1`, which enables the CPU sampler and leaves graphics selection to the config. Run
@@ -303,6 +409,42 @@ Input: XInput pads. With none connected, the keyboard acts as a pad while the ga
 | Q / E, Z / C | shoulders, triggers |
 | F / H | stick clicks |
 | Esc, Tab | Menu, View |
+
+To play with keys and mouse laid out like GTA V on PC (off by default):
+
+1. Start the game and press `F1`.
+2. Press `E` until Controls shows, and turn on GTA V KEYS AND MOUSE and MOUSE CAPTURE.
+3. Press `F1` to close the menu. Both stay on for the next start.
+
+The keys are then `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3,
+`C` = R3, `E` = D-pad right, `M` = D-pad up, `Z` = D-pad down, `G` = D-pad left, `V` = View, `P`
+or `Esc` = Menu (letters by their place on the keyboard, as in the table above). The right and
+left mouse buttons are LT and RT, and the mouse turns the camera. From
+Belobug/VIctory-Belobug-AMD (pull request #295 by zhu1025960209-web).
+
+`F` gets in and out of a vehicle and also switches the keys to driving: then `W` drives, `S`
+brakes and reverses, `Space` is the handbrake and the mouse buttons aim and shoot from the
+vehicle. The keys can't tell when the game puts you in a vehicle or takes you out by itself, or
+when `F` found no vehicle near: if `W` and `S` do the wrong thing, press `F2` once. The frame rate
+in the corner (FPS ON SCREEN in `F1`) shows ON FOOT or DRIVING.
+
+MOUSE CAPTURE keeps the cursor hidden inside the game's window while it is in front, so a click
+never lands on another window or screen. Hold `Alt` to get the cursor back (for the close button,
+the taskbar or another window); switching to another window or opening `F1` lets it go too.
+MOUSE SENSITIVITY and INVERT MOUSE Y are in the same tab. From trustno1-coder/VIctory-NVIDIA
+(06afe63, e68f48a). The same switches can be set as `LEONIDA_KBM_GTA=1`,
+`LEONIDA_MOUSE_CAPTURE=1`, `LEONIDA_MOUSE_SENS` and `LEONIDA_MOUSE_INVERT_Y=1`.
+
+`F1` opens the settings menu while the game runs. It shows only what applies at once: Display (fps
+on screen, the performance panel, a frame-rate cap), Frame generation (its amount), Picture (the
+DLSS model and sharpness, while DLSS runs) and Controls (the GTA V keys, mouse speed, invert Y,
+mouse capture). Turning DLSS on and its mode need a restart and are in the launcher.
+`Q` / `E` change tab, the arrows or `W` / `S` move, the arrows or `A` / `D` change a value, `Enter` or a click moves
+it on, `Esc` or `F1` closes. While it is open the game gets no keyboard or mouse. A change applies at once and is
+saved to `%LOCALAPPDATA%\leonida\settings\switches.json`, which the next start reads (a variable you set by hand
+still wins). Settings that need a restart are in the Leonida launcher. `F3` shows a performance panel
+(`LEONIDA_PANEL=1` from the start). `LEONIDA_MENU=0` leaves `F1` and `F3` to the game;
+`LEONIDA_SAVED_SETTINGS=0` ignores the saved file. Details: `docs/notes/2026-11-27-frame-generation.md`.
 
 ### Testing the optional one-record clamp
 
@@ -384,6 +526,22 @@ the code (`leonida.toml` and `%LOCALAPPDATA%\leonida`), so updating keeps them.
   ([victory-amd](https://github.com/myokex/victory-amd), commit `c6dc4d8`), which adapts pull request #115 by
   Spexivus, its correction by joroyt and a part of VIctory #1122 by tightfall. The read-beside fix for kernel reads
   into title memory is by **Joshua Odom** (commit `10ea38e` of the same fork family).
+- DLSS Super Resolution is ported from
+  **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (commit `959dcaf`):
+  the Streamline bindings and the DLSS path are work of **readmet3xt-lab** (commit `fc8b9ca`), and the
+  FidelityFX upscaler path, its renderer sites and the host work in the title's command list come from
+  **DexNom**'s fork ([DexNom/VIctory](https://github.com/DexNom/VIctory)). DLSS Frame Generation is ported
+  from the same fork: the proxies and present path (`fc8b9ca`), the colour without the interface (`1d0fa87`)
+  and the frame timing line (`8a93538`) by **readmet3xt-lab**, 2x to 6x and the check's teardown (`22c6be2`)
+  by **trustno1-coder**. NVIDIA DLSS and Streamline are NVIDIA's; their files are downloaded by the user and
+  are not part of this repository.
+- On the local branch `feat/nvidia-base` the gpu, shader, hle and formats crates are those of
+  **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** (`df2daaf` to
+  `63b902f`), whose renderer comes from **codec-d**'s cool_fox (`f4b48ad`) and whose history runs through
+  **[readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound)**; the memory stack there is by
+  **skornuta** (victory-memory-stack `57fb136`) and the PS4 pads by **FrancescoGelosoEterea** (VIscosity
+  `d8db7a0`). [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) is by **dashdogy** (MIT); it is not
+  part of this repository.
 - Logo: ["Grand Theft Auto VI" icon by SlyDevil](https://www.steamgriddb.com/icon/122618) on SteamGridDB.
 - The victory-gta6 changes were developed with [Claude Code](https://claude.com/claude-code).
 
