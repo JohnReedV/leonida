@@ -992,6 +992,8 @@ fn create() -> anyhow::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             leonida_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // pixel and vertex programs cannot declare a wave size (`LEONIDA_PS_HALVES`)
+            leonida_shader::emit::set_host_pixel_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             leonida_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
@@ -1048,6 +1050,9 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = adapter.as_ref() {
+            segments::log(adapter);
+        }
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -1306,6 +1311,9 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// The states of the host copies of title memory the list uses
+    /// (`LEONIDA_BUFFER_STATES`, [`BufferStates`]).
+    buffers: Mutex<BufferStates<ID3D12Resource>>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -4020,12 +4028,15 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod budget;
 use budget::Budget;
+mod buffer_states;
+pub(crate) use buffer_states::{BUFFER_COPY_DEST, BUFFER_READ, BUFFER_WRITE, BufferStates};
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
 mod panel;
 mod place;
+mod segments;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4444,6 +4455,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                buffers: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
@@ -5566,10 +5578,19 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        // An aperture segment near its limit (`LEONIDA_SEGMENT_TIGHT`): every
+        // flight lands as it is sent, and idle lists and preludes past a few go.
+        let tight = self.adapter.as_ref().is_some_and(segments::tight);
+        if tight {
+            crate::list::trim_idle();
+            segments::trim_preludes();
+        }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
+        } else if tight {
+            self.settle(&mut submitted, WHY_MOST);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
@@ -6669,6 +6690,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.buffers_common();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6794,6 +6816,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.buffers_clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7261,6 +7284,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
+        barriers.extend(self.buffers_first());
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }

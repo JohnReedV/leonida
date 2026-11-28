@@ -27,12 +27,13 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use leonida_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
+use super::xmem::PageRuns;
 use crate::{HleModule, hle_export};
 
 /// The factory interface the title asks for.
@@ -54,6 +55,11 @@ type Out = *mut *mut c_void;
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
 pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes room for a pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if iid == FACTORY => {
@@ -92,9 +98,15 @@ extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
 }
 
 extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
+    release_with(this, || {})
+}
+
+/// [`release`], running `on_last` before the last reference frees the object.
+fn release_with<T>(this: *mut Instance<T>, on_last: impl FnOnce()) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
+        on_last();
         // SAFETY: the last reference; created by `Instance::create`.
         drop(unsafe { Box::from_raw(this) });
     }
@@ -122,7 +134,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -145,16 +157,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if walls_trace() != 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).insert(file as usize, name);
+    }
     put(out, file)
 }
 
@@ -457,10 +470,19 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    release_with(this, || {
+        if walls_trace() != 0 {
+            // Before the object's address can be used again.
+            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(this as usize));
+        }
+    })
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    release_file as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -576,7 +598,7 @@ struct Lane {
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Read)>,
+    reads: VecDeque<(u64, Read, Option<PageRuns>)>,
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
@@ -594,6 +616,8 @@ struct Job {
     seq: u64,
     request: Request,
     note: Note,
+    /// The destination's pages, resolved before the read ran ([`list_mode`]).
+    pages: Option<PageRuns>,
     staging: u64,
 }
 
@@ -682,9 +706,9 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+/// The live files, by the address of our file object, with their paths, while
+/// the walls trace is on (a request names its file by that address).
+static WALLS_FILES: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(Default::default);
 
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
@@ -697,7 +721,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     } else {
         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        files.get(&source).cloned().unwrap_or_else(|| "?".to_string())
     };
     let hr = match result {
         Ok(()) => 0,
@@ -806,7 +830,7 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = leonida_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute(&job.request, job.pages.as_ref());
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -868,14 +892,14 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let &(seq, Read { request, note }, _) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (_, _, pages) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -888,6 +912,7 @@ impl Lanes {
             seq,
             request,
             note,
+            pages,
             staging,
         })
     }
@@ -929,9 +954,14 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(mut read) => {
+                Command::Read(mut read, mut pages) => {
                     read.note.submitted(&read.request, early);
-                    lane.reads.push_back((seq, read));
+                    // Only the title's own submit: before it the list is not
+                    // filled in yet.
+                    if pages.is_none() && !early && list_mode() == PageList::Submit {
+                        pages = resolve(&read.request, "submit");
+                    }
+                    lane.reads.push_back((seq, read, pages));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
@@ -1058,8 +1088,71 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Read),
+    /// A read, with its destination's pages if already resolved.
+    Read(Read, Option<PageRuns>),
     Status(Status),
+}
+
+/// When a page destination's list is read (`LEONIDA_PAGE_LIST`). `late`, the
+/// default: when a worker runs the request, as before. `submit`: at the
+/// title's own submit, resolved to the pages' memory and held, so that a list
+/// the title changes or pages it frees afterwards cannot send the write
+/// astray (and a list changed during the write is not followed). `enqueue`:
+/// as the request comes in, to compare. A list not resolved then is read when
+/// the request runs. From klbf-lab 7d0af2e (PastiiJay, analysis by
+/// JappertjeV), where `submit` is the default (before it, walls were missing
+/// in about half of their runs); not measured here yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageList {
+    Late,
+    Submit,
+    Enqueue,
+}
+
+fn list_mode() -> PageList {
+    static MODE: OnceLock<PageList> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_list_mode(std::env::var("LEONIDA_PAGE_LIST").ok().as_deref());
+        if mode != PageList::Late {
+            tracing::info!(?mode, "dstorage: page lists read at");
+        }
+        mode
+    })
+}
+
+fn parse_list_mode(value: Option<&str>) -> PageList {
+    match value.map(str::trim) {
+        Some("submit") => PageList::Submit,
+        Some("enqueue") => PageList::Enqueue,
+        _ => PageList::Late,
+    }
+}
+
+/// A page destination's list resolved to memory now; `None` (read again when
+/// the request runs) for other requests, or if a page is not the title's yet.
+fn resolve(request: &Request, at: &str) -> Option<PageRuns> {
+    if request.options & PAGE_DESTINATION == 0 || request.destination.is_null() {
+        return None;
+    }
+    let offset = (request.page_offset & 0xffff) as usize;
+    let len = if request.options & (ZLIB | BCPACK) == 0 {
+        request.source_size
+    } else {
+        request.destination_size
+    } as usize;
+    let pages = read_list(request.destination.cast(), offset, len);
+    let runs = super::xmem::pages_known(&pages, offset, len)
+        .then(|| super::xmem::resolve_pages(&pages, offset, len))
+        .flatten();
+    if runs.is_none() {
+        tracing::debug!(
+            at,
+            first = pages.first(),
+            pages = pages.len(),
+            "dstorage: page list not resolved; read again when the request runs"
+        );
+    }
+    runs
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1142,7 +1235,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     }
     let reads = || {
         commands.iter().filter_map(|c| match c {
-            Command::Read(read) => Some(read),
+            Command::Read(read, _) => Some(read),
             Command::Status(_) => None,
         })
     };
@@ -1293,7 +1386,12 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    let pages = if list_mode() == PageList::Enqueue {
+        resolve(&request, "enqueue")
+    } else {
+        None
+    };
+    queue(this, Command::Read(Read { request, note }, pages));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1395,8 +1493,9 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// Reads, inflates and/or unpacks, and writes one request; `pages` is its
+/// destination's list resolved earlier ([`list_mode`]).
+fn execute(request: &Request, pages: Option<&PageRuns>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1425,8 +1524,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, pages, size, |out| {
+            read_into(request, out).map(|()| size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -1439,7 +1540,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(request, pages, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1613,9 +1714,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
 /// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// allocation, and otherwise go through a buffer. `pages` is the page list
+/// resolved earlier; without it the list is read now.
 fn into_destination(
     request: &Request,
+    pages: Option<&PageRuns>,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
@@ -1638,6 +1741,9 @@ fn into_destination(
         }
         return filled;
     }
+    if let Some(runs) = pages {
+        return into_pages(Dest::Runs(runs), len, &mut fill);
+    }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
     let mut pages = page_list(list, offset, len);
@@ -1646,7 +1752,7 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(Dest::List(&pages, offset), len, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1664,18 +1770,55 @@ fn into_destination(
     Ok(())
 }
 
-/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+/// Physical pages a destination goes to: a list of page numbers read again
+/// on every try, from `offset` into the first, or pages resolved earlier.
+#[derive(Clone, Copy)]
+enum Dest<'a> {
+    List(&'a [usize], usize),
+    Runs(&'a PageRuns),
+}
+
+impl Dest<'_> {
+    fn window(self, len: usize) -> Option<super::xmem::PageWindow> {
+        match self {
+            Dest::List(pages, offset) => super::xmem::page_window(pages, offset, len),
+            Dest::Runs(runs) => runs.window(),
+        }
+    }
+
+    fn write(self, data: &[u8]) -> bool {
+        match self {
+            Dest::List(pages, offset) => super::xmem::write_physical(pages, offset, data),
+            Dest::Runs(runs) => runs.write(data),
+        }
+    }
+
+    fn written(self, len: usize) {
+        match self {
+            Dest::List(pages, offset) => super::xmem::pages_written(pages, offset, len),
+            Dest::Runs(runs) => runs.written(len),
+        }
+    }
+
+    fn known(self, len: usize) -> bool {
+        match self {
+            Dest::List(pages, offset) => super::xmem::pages_known(pages, offset, len),
+            Dest::Runs(_) => true,
+        }
+    }
+}
+
+/// Runs `fill` on `len` bytes of `dest`.
 fn into_pages(
-    pages: &[usize],
-    offset: usize,
+    dest: Dest,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) = dest.window(len) {
         let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
+        dest.written(len);
         return filled;
     }
     let mut data = vec![0; len];
@@ -1688,21 +1831,26 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("LEONIDA_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    // For the log: where in the first page, and how many pages the list names.
+    let (offset, pages) = match dest {
+        Dest::List(pages, offset) => (offset, pages.len()),
+        Dest::Runs(_) => (0, 0),
+    };
+    let mut written = dest.write(&data[..n]);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = dest.write(&data[..n]);
     }
     if written {
-        super::xmem::pages_written(pages, offset, n);
+        dest.written(n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
         Ok(())
     } else {
-        let known = super::xmem::pages_known(pages, offset, len);
+        let known = dest.known(len);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
         // Said aloud: the title never reads a request's result
         // (it only polls for completion), so a destination left unwritten
@@ -1711,7 +1859,7 @@ fn into_pages(
         tracing::warn!(
             offset,
             len,
-            pages = pages.len(),
+            pages,
             "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
         );
         Err(E_INVALIDARG)
@@ -1801,6 +1949,27 @@ mod tests {
         let mut factory = std::ptr::null_mut();
         assert_eq!(DStorageGetFactory(&FACTORY, &mut factory), S_OK);
         factory
+    }
+
+    #[test]
+    fn a_refused_factory_interface_clears_the_out_pointer() {
+        // `_COM_Outptr_`: *ppv is null on failure, not the caller's stale value.
+        let unknown = Guid::new(0, 0, 0, [0; 8]);
+        let mut out = 0x1234 as *mut c_void;
+        assert_eq!(DStorageGetFactory(&unknown, &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+
+        let mut out = 0x1234 as *mut c_void;
+        assert_eq!(
+            DStorageGetFactory(std::ptr::null(), &mut out),
+            E_NOINTERFACE
+        );
+        assert!(out.is_null());
+
+        assert_eq!(
+            DStorageGetFactory(&FACTORY, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
@@ -2099,7 +2268,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, None, len, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2113,6 +2282,53 @@ mod tests {
                 xmem::page_window(&[page], 0, PAGE).unwrap().bytes().fill(0);
             }
         }
+    }
+
+    #[test]
+    fn the_page_list_switch_keeps_late_unless_asked() {
+        assert_eq!(parse_list_mode(None), PageList::Late);
+        assert_eq!(parse_list_mode(Some("late")), PageList::Late);
+        assert_eq!(parse_list_mode(Some("bogus")), PageList::Late);
+        assert_eq!(parse_list_mode(Some("submit")), PageList::Submit);
+        assert_eq!(parse_list_mode(Some(" enqueue ")), PageList::Enqueue);
+    }
+
+    #[test]
+    fn a_resolved_list_is_written_where_it_pointed_when_resolved() {
+        use crate::modules::xmem;
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        // In place (consecutive pages) and through a buffer.
+        for old in [[pages[0], pages[1]], [pages[1], pages[0]]] {
+            let new = [pages[3], pages[2]];
+            let mut list = old;
+            let at = list.as_mut_ptr();
+            let len = PAGE + 100;
+            let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
+            let resolved = resolve(&r, "test").expect("pages the title owns");
+            // The title reuses its table after its submit.
+            // SAFETY: our own list.
+            unsafe { at.cast::<[usize; 2]>().write_volatile(new) };
+            let mut runs = 0;
+            let written = into_destination(&r, Some(&resolved), len, |out| {
+                runs += 1;
+                out.fill(0x5a);
+                Ok(out.len())
+            });
+            assert_eq!((written, runs), (Ok(()), 1));
+            let window = |page: usize, len| xmem::page_window(&[page], 0, len).unwrap();
+            assert!(window(old[0], PAGE).bytes().iter().all(|&b| b == 0x5a));
+            assert!(window(old[1], 100).bytes().iter().all(|&b| b == 0x5a));
+            assert!(new.iter().all(|&p| window(p, PAGE).bytes().iter().all(|&b| b == 0)));
+            for page in old {
+                window(page, PAGE).bytes().fill(0);
+            }
+        }
+        // Pages the title does not own yet: read again when the request runs.
+        let mut list = [0usize; 2];
+        let r = request(PAGE_DESTINATION, list.as_mut_ptr().cast(), 100, std::ptr::null(), 0, 100);
+        assert!(resolve(&r, "test").is_none());
     }
 
     #[test]
@@ -2139,7 +2355,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2249,7 +2465,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note }, None));
     }
 
     #[test]

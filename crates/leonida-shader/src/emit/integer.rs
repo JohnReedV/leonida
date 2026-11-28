@@ -402,7 +402,12 @@ impl Lower<'_> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if self.half_waves {
+                    // the lane in its half: masks are the half's
+                    let k31 = k(self, 31);
+                    lane = self.s.m.bin(c, Bin::And, lane, k31);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

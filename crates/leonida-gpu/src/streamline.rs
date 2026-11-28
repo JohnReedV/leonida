@@ -248,6 +248,7 @@ macro_rules! once {
 }
 
 pub(crate) mod fsr;
+pub mod fsr_dll;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
