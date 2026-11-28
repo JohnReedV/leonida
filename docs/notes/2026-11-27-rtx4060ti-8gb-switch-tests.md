@@ -137,7 +137,12 @@ tester's words the new one.
 - The tester saw no missing textures or sound problems before the crash.
 - The robbery crash in the section above was in another scene, so this run doesn't say whether
   the fix stopped that one.
-- The tester sent a screenshot from this run; it is not described here.
+- The tester sent a screenshot of the console window at the crash, described here and not
+  added. It shows our host device removed with relay mode 1 (`LEONIDA_RELAY=1`) and two
+  submissions sent ahead, no breadcrumbs (`0x887A0004`, DRED off), and the removal as
+  `0x887A0006`. After it, buffer reads and writes failed with `0x887A0005` because the device
+  was already gone. No command is named: a diagnostics build with `LEONIDA_D3D12_DEBUG=1` would
+  be needed for that.
 
 ## A second `nvidia-8gb` pair, from the launcher
 
