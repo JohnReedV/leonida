@@ -78,6 +78,9 @@ It is a fork of [fxceless/victory-gta6](https://github.com/fxceless/victory-gta6
 | `docs/` | architecture, asset policy, ray tracing, the fork's measurement log (`docs/notes/`, one file per change; `docs/fork-notes.md` up to 2026-11-27) |
 | `.claude/skills/` | agent skills, copied in `.agents/skills/` for other agents; [AGENTS.md](AGENTS.md) lists them. Edit both copies |
 
+The launcher is in its own repository,
+[ProjectLeonidaL/Leonida-launcher](https://github.com/ProjectLeonidaL/Leonida-launcher). Launcher changes go there, not here.
+
 ## Commands
 
 Windows only; the toolchain is pinned in `rust-toolchain.toml`. None of these need the game except the last two.
@@ -209,7 +212,12 @@ And it follows these rules:
   vendor's card to check before it is turned on by default.
 - Anything that leaves console work out to gain speed (ray tracing off, effects dropped, the 30 fps interval
   lifted) goes behind a `LEONIDA_*` switch, off by default, in an opt-in profile.
-- Leave out downloaders, launchers, overlays, telemetry, anything that reaches the network, and Python files.
+- Leave out downloaders, telemetry, anything that reaches the network, and Python files.
+- Leave out other forks' launchers and in-game menus. Ours are the launcher in
+  [ProjectLeonidaL/Leonida-launcher](https://github.com/ProjectLeonidaL/Leonida-launcher) and our own F1 menu (U-11).
+- The F1 menu is the one overlay in this tree: it lets players change settings while they play. It never reaches
+  the network, and while it is closed it draws nothing and costs no more than one check a frame. A setting it
+  offers follows the same rules as the switch behind it: off by default unless measured to help on every card.
 - Skip pure refactors and renames in code this fork has changed: they cost conflicts and change nothing a player
   sees.
 
