@@ -133,16 +133,27 @@ impl Buffers {
     }
 
     /// Records the copy of the box onto `back` (of `width` x `height`, in the
-    /// state to be copied into), its upper left corner at `at`.
-    fn copy(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, at: (u32, u32), (width, height): (u32, u32)) {
+    /// state to be copied into), its upper left corner at `at`. `host` keeps
+    /// the buffers it reads until it is reset, so they may be dropped at once.
+    fn copy(
+        &mut self,
+        host: &HostList,
+        back: &ID3D12Resource,
+        at: (u32, u32),
+        (width, height): (u32, u32),
+    ) {
         let (w, h) = size(self.shape, self.scale);
         if at.0 >= width || at.1 >= height {
             return;
         }
+        let list = &host.list;
+        host.keep(&self.card);
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
             if std::mem::take(&mut self.fresh) {
-                list.CopyResource(&self.card, &self.uploads[self.turn].0);
+                let upload = &self.uploads[self.turn].0;
+                host.keep(upload);
+                list.CopyResource(&self.card, upload);
                 list.ResourceBarrier(&[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -206,8 +217,8 @@ impl Notice {
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
-            // (Its buffers stay: the card may still read them.)
-            std::mem::forget(self.buffers.take());
+            // The lists that copied from them keep them while the card reads.
+            self.buffers = None;
             self.done = true;
             return;
         }
@@ -215,7 +226,6 @@ impl Notice {
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, self.shape, format, scale);
             self.written = false;
             if self.buffers.is_none() {
@@ -229,7 +239,7 @@ impl Notice {
         }
         let (w, _) = size(self.shape, scale);
         let at = (width.saturating_sub(w) / 2, 24 * scale);
-        buffers.copy(&list.list, back, at, (width, height));
+        buffers.copy(list, back, at, (width, height));
     }
 }
 
