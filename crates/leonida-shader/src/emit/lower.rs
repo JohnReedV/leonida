@@ -2796,6 +2796,7 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        self.s.m.expand_guarded_stores();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4450,9 +4451,9 @@ impl<'a> Lower<'a> {
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
+    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: one thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// found. In the entry block, which every thread runs; only the reset is guarded.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
@@ -4465,20 +4466,27 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        if let (Some(first), StageIo::Cs(cs)) = (self.pairs, &self.x.native.io) {
-            // the console waves' meeting counters too: thread n zeroes counter n (the last one
-            // past them)
+        // An ordinary LDS store needs a single writer: in a compute group thread 0 resets the
+        // counter (the other stages have no group to share it with).
+        let flat = matches!(self.x.native.io, StageIo::Cs(_))
+            .then(|| self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]));
+        match flat {
+            Some(flat) => {
+                let thread0 = self.s.m.cmp(e, pred::EQ, flat, zero);
+                self.s.m.guarded_store(e, thread0, ptr, zero);
+            }
+            None => self.s.m.store(e, ptr, zero),
+        }
+        if let (Some(first), StageIo::Cs(cs), Some(flat)) = (self.pairs, &self.x.native.io, flat) {
+            // the console waves' meeting counters too: thread n zeroes counter n, one writer
+            // each
             let waves = cs.threads.iter().product::<u32>() / 64;
-            let i32t = self.s.t.i32;
-            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
             let last = self.s.m.i32(waves - 1);
-            let past = self.s.m.cmp(e, pred::IUGT, flat, last);
-            let n = self.s.m.select(e, past, last, flat);
+            let own = self.s.m.cmp(e, pred::IULE, flat, last);
             let first = self.s.m.i32(first);
-            let at = self.s.m.bin(e, Bin::Add, first, n);
+            let at = self.s.m.bin(e, Bin::Add, first, flat);
             let ptr = self.s.m.element(e, lds, at);
-            self.s.m.store(e, ptr, zero);
+            self.s.m.guarded_store(e, own, ptr, zero);
         }
         self.group_sync(e);
         let one = self.s.m.i32(1);
@@ -4768,7 +4776,10 @@ impl<'a> Lower<'a> {
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        // Identical ordinary stores still race. Elect one active lane per host wave;
+        // the deferred split guards only the store, never either group rendezvous.
+        let first = self.s.op(at, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+        self.s.m.guarded_store(at, first, ptr, mine);
         self.group_sync(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);

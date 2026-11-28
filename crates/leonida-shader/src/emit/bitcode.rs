@@ -222,6 +222,9 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Stores made conditional only after all block appends and phi edges settle
+    /// ([`Module::guarded_store`]): block, place in its body, condition.
+    guarded_stores: Vec<(usize, usize, V)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -391,6 +394,53 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    fn replace_phi_predecessor(&mut self, block: usize, old: usize, new: usize) {
+        for &id in &self.blocks[block].phis {
+            if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                for (_, from) in incoming {
+                    if *from == old {
+                        *from = new;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Guard just this store, keeping the instructions after it on the common path.
+    /// Callers may still append to this block, including after its terminator was set.
+    pub fn guarded_store(&mut self, block: usize, condition: V, ptr: V, value: V) {
+        self.guarded_stores
+            .push((block, self.blocks[block].body.len(), condition));
+        self.store(block, ptr, value);
+    }
+
+    /// Split after lowering has finished filling phis, before optimisation.
+    pub fn expand_guarded_stores(&mut self) {
+        // Later appends have larger places within a block. Splitting them first leaves
+        // every earlier recorded place intact, including several exchanges in a loop.
+        for (block, position, condition) in
+            std::mem::take(&mut self.guarded_stores).into_iter().rev()
+        {
+            let write = self.new_block();
+            let join = self.new_block();
+            let suffix = self.blocks[block].body.split_off(position + 1);
+            let store = self.blocks[block]
+                .body
+                .pop()
+                .expect("guarded store position");
+            assert!(matches!(self.insts[store as usize].op, Op::Store(..)));
+            let term = self.blocks[block].term.take();
+            self.blocks[write].body.push(store);
+            self.blocks[write].term = Some(Term::Br(join));
+            self.blocks[join].body = suffix;
+            self.blocks[join].term = term;
+            self.blocks[block].term = Some(Term::CondBr(condition, write, join));
+            for &to in successors(term).iter() {
+                self.replace_phi_predecessor(to, block, join);
+            }
+        }
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -550,6 +600,10 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        debug_assert!(
+            self.guarded_stores.is_empty(),
+            "guarded stores must be expanded first"
+        );
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -1233,6 +1287,55 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    /// Each guarded store ends up alone in its own block, and the loop's phi
+    /// names a block that really branches to it, including for a store
+    /// added after the block's terminator was set.
+    #[test]
+    fn guarded_stores_split_only_themselves_off() {
+        let mut m = Module::default();
+        let [entry, header, exit] = [(); 3].map(|()| m.new_block());
+        let (zero, one, three) = (m.i32(0), m.i32(1), m.i32(3));
+        let ptr = m.global("mailbox", m.type_of(zero), 3);
+        let count = m.phi(header, m.type_of(zero));
+        let next = m.bin(header, Bin::Add, count, one);
+        let first = m.cmp(header, pred::EQ, count, zero);
+        m.guarded_store(header, first, ptr, next);
+        let repeat = m.cmp(header, pred::IULT, next, three);
+        m.set_phi(count, vec![(zero, entry), (next, header)]);
+        m.terminate(entry, Term::Br(header));
+        m.terminate(header, Term::CondBr(repeat, header, exit));
+        m.guarded_store(header, first, ptr, one);
+        m.terminate(exit, Term::Ret);
+
+        m.expand_guarded_stores();
+
+        assert!(m.guarded_stores.is_empty());
+        let stores: Vec<usize> = (0..m.blocks.len())
+            .filter(|&b| {
+                m.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| matches!(m.insts[i as usize].op, Op::Store(..)))
+            })
+            .collect();
+        assert_eq!(stores.len(), 2);
+        for &b in &stores {
+            assert_eq!(m.blocks[b].body.len(), 1, "only the store is conditional");
+            assert!(matches!(m.blocks[b].term, Some(Term::Br(_))));
+        }
+        assert!(matches!(m.blocks[header].term, Some(Term::CondBr(c, _, _)) if c == first));
+        for (b, block) in m.blocks.iter().enumerate() {
+            for &p in &block.phis {
+                let Op::Phi(incoming) = &m.insts[p as usize].op else {
+                    unreachable!()
+                };
+                for &(_, from) in incoming {
+                    assert!(successors(m.blocks[from].term).contains(&b), "phi edge {from} to {b}");
+                }
+            }
+        }
     }
 
     #[test]
