@@ -6,7 +6,8 @@ concurrent DirectStorage workers, while `write_physical` could copy into a live 
 This violates the exclusive-access requirement of Rust mutable slices. The runtime must
 exclude its own overlapping writers even though the title can access its separate aliases.
 
-Each allocation now tracks active byte ranges in 64 independent, cache-line-aligned lock groups.
+With `LEONIDA_PAGE_WINDOW_LOCK=1`, each allocation tracks active byte ranges in 64
+independent, cache-line-aligned lock groups.
 Page numbers choose a group by hashing; multi-page requests acquire groups in ascending order
 to avoid lock-order cycles. Each group uses a mutex and condition variable. A
 `PageWindow` holds its range and its section until dropped. An overlapping writer waits;
@@ -17,9 +18,12 @@ neither the page table nor the title-mapping lock. DirectStorage releases its wr
 before publishing the bytes to the GPU side, including after a partial decode failure.
 
 The existing section-window optimization, commitment tracking, title alias mapping and
-write-publication ranges are retained. No new profile or switch is introduced: the existing
-`LEONIDA_SECTION_WINDOW=0` fallback remains available. This is a correctness repair for both
-paths, not a new FPS optimization. P-4's broader alias-mapping bottleneck remains open.
+write-publication ranges are retained. The overlap guard is off by default; only
+`LEONIDA_PAGE_WINDOW_LOCK=1` enables it. With it unset or any other value, `PageRuns::write`
+keeps main's direct copy / temporary-view paths, and `PageRuns::window` keeps main's
+unlocked view and section lifetime. The existing `LEONIDA_SECTION_WINDOW=0` fallback
+remains available. This is an opt-in correctness repair for both paths, not a new FPS
+optimization. P-4's broader alias-mapping bottleneck remains open.
 
 ## Regression coverage
 
@@ -124,8 +128,31 @@ was not verified; this is not a visual-correctness or smooth-gameplay pass.
 Main `e57a26a` adds `PageRuns` and the opt-in enqueue/submit page-list snapshots.
 Keep that API: its direct window and copy-write paths use the same guarded
 `PageWindow::map`, and DirectStorage drops the window before `Dest::written`.
-The range exclusion and its tests are retained. No runtime option is enabled by
-this merge. The measurements above remain pinned to the stated revisions; they
+The range exclusion and its tests are retained behind the opt-in switch described
+above. No runtime option is enabled by default. The measurements above remain pinned to
+the stated revisions, with the guard active; they
 are not relabelled as measurements of the newly merged renderer. The extra game
 repeat was stopped rather than restarting gameplay or corpus validation for the
 merge.
+
+## Review follow-up: opt-in overlap guard
+
+At the maintainer's request, the guard is now off by default because the measurements
+above predate the renderer replacement in #128. Set `LEONIDA_PAGE_WINDOW_LOCK=1` before
+launching to try exclusion if torn pages are observed; no profile or launcher enables it.
+The setting is read once per process; lock groups are allocated only when used.
+The unlocked path retains main's behavior rather
+than making an unmeasured lock mandatory. Existing runtime results are retained, and
+no further gameplay A/B was requested for this switch.
+
+The overlap and all-lock-group regressions explicitly select the guarded path, independent
+of the process setting. Another regression exercises the public window/copy APIs with the
+process setting: an overlapping writer must finish before the first window is dropped when
+off, and wait for its release when on. It covers kept and temporary views without racing
+live Rust slices or changing process-wide environment variables inside parallel tests.
+
+The optimized CPU-only Proton suites pass with `LEONIDA_PAGE_WINDOW_LOCK=0` and `1`:
+31 memory tests and 21 DirectStorage tests in each mode, with one ignored benchmark per
+suite. The process-setting regression also verifies that disabled windows do not allocate
+lock groups. The asset-policy check and `git diff --check` pass. No game was launched for
+this follow-up, as requested in review.

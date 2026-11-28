@@ -415,9 +415,9 @@ struct WriteRanges {
 struct Section {
     handle: HANDLE,
     pages: usize,
-    /// Runtime writers may target overlapping bytes, including on one
-    /// DirectStorage queue. A window holds its exact range until dropped.
-    writers: [WriteRanges; WRITE_SHARDS],
+    /// Allocated only for the opt-in overlap guard. A guarded window holds
+    /// its exact byte range until dropped.
+    writers: std::sync::OnceLock<Box<[WriteRanges; WRITE_SHARDS]>>,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -502,10 +502,9 @@ impl Section {
 }
 
 // SAFETY: section handles and their views can be used from any thread.
-// SectionWrite excludes overlapping mutable runtime windows.
 unsafe impl Send for Section {}
-// SAFETY: shared window initialization and commitment are synchronized;
-// SectionWrite protects mutable byte access and keeps the section alive.
+// SAFETY: shared window initialization and commitment are synchronized.
+// Mutable byte access has the same aliasing requirements as PageWindow::bytes.
 unsafe impl Sync for Section {}
 
 impl Drop for Section {
@@ -786,10 +785,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let section = Arc::new(Section {
         handle,
         pages: n,
-        writers: std::array::from_fn(|_| WriteRanges {
-            held: Mutex::new(Vec::new()),
-            available: Condvar::new(),
-        }),
+        writers: std::sync::OnceLock::new(),
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
@@ -941,8 +937,8 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
-/// One window per run of consecutive pages, not one per page. Both kept
-/// and temporary views exclude overlapping runtime writers until dropped.
+/// One window per run of consecutive pages, not one per page. With
+/// `LEONIDA_PAGE_WINDOW_LOCK=1`, kept and temporary views exclude overlapping writers.
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     resolve_pages(pages, offset, data.len()).is_some_and(|runs| runs.write(data))
@@ -968,20 +964,43 @@ pub(crate) fn resolve_pages(pages: &[usize], offset: usize, len: usize) -> Optio
     })
 }
 
+/// Opt-in overlap exclusion for runtime physical-page writers. Off by default:
+/// its CPU cost has not been remeasured after the renderer replacement.
+fn page_window_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PAGE_WINDOW_LOCK").is_some_and(|v| v == "1"))
+}
+
 impl PageRuns {
     /// Copies `data` (at most the resolved length) in. False if the host
     /// fails.
     pub(crate) fn write(&self, data: &[u8]) -> bool {
+        self.write_with_lock(data, page_window_lock())
+    }
+
+    fn write_with_lock(&self, data: &[u8], lock: bool) -> bool {
         let (mut within, mut done) = (self.within, 0);
         for (slice, n) in &self.runs {
             if done == data.len() {
                 break;
             }
             let k = (n * PAGE - within).min(data.len() - done);
-            let Some(mut window) = PageWindow::map(slice, *n, within, k) else {
-                return false;
-            };
-            window.bytes().copy_from_slice(&data[done..done + k]);
+            if lock {
+                let Some(mut window) = PageWindow::map(slice, *n, within, k, true) else {
+                    return false;
+                };
+                window.bytes().copy_from_slice(&data[done..done + k]);
+            } else if let Some(at) = slice.section.window(slice.index, *n) {
+                let to = (at + within) as *mut u8;
+                // SAFETY: committed bytes of the section's view, which `runs`
+                // holds; the title's other uses of them race as on the console.
+                unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to, k) };
+            } else {
+                let Some(mut view) = View::map(slice, *n) else {
+                    return false;
+                };
+                view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+            }
             (within, done) = (0, done + k);
         }
         true
@@ -989,10 +1008,14 @@ impl PageRuns {
 
     /// The bytes in place when they are one run of one section.
     pub(crate) fn window(&self) -> Option<PageWindow> {
+        self.window_with_lock(page_window_lock())
+    }
+
+    fn window_with_lock(&self, lock: bool) -> Option<PageWindow> {
         let [(slice, n)] = self.runs.as_slice() else {
             return None;
         };
-        PageWindow::map(slice, *n, self.within, self.len)
+        PageWindow::map(slice, *n, self.within, self.len, lock)
     }
 
     /// As [`pages_written`] for the first `len` bytes, for the pages as
@@ -1032,13 +1055,13 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
-    // Holds the section and excludes overlapping runtime writers.
-    _write: SectionWrite,
+    // Excludes overlapping runtime writers only when explicitly enabled.
+    _write: Option<SectionWrite>,
 }
 
 enum Window {
     /// In the section's own view, which the section holds.
-    Kept(usize),
+    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
     Own(View),
 }
 
@@ -1082,7 +1105,12 @@ impl SectionWrite {
         while needed != 0 {
             let shard = needed.trailing_zeros() as usize;
             needed &= needed - 1;
-            let ranges = &write.section.writers[shard];
+            let ranges = &write.section.writers.get_or_init(|| {
+                Box::new(std::array::from_fn(|_| WriteRanges {
+                    held: Mutex::new(Vec::new()),
+                    available: Condvar::new(),
+                }))
+            })[shard];
             let mut held = ranges.held.lock().unwrap_or_else(|e| e.into_inner());
             while held
                 .iter()
@@ -1105,7 +1133,7 @@ impl Drop for SectionWrite {
         while self.shards != 0 {
             let shard = self.shards.trailing_zeros() as usize;
             self.shards &= self.shards - 1;
-            let ranges = &self.section.writers[shard];
+            let ranges = &self.section.writers.get().expect("live write groups")[shard];
             let mut held = ranges.held.lock().unwrap_or_else(|e| e.into_inner());
             let index = held
                 .iter()
@@ -1119,20 +1147,25 @@ impl Drop for SectionWrite {
 }
 
 impl PageWindow {
-    fn map(slice: &Slice, n: usize, within: usize, len: usize) -> Option<Self> {
-        if within.checked_add(len)? > n.checked_mul(PAGE)? {
-            return None;
-        }
-        let start = slice.index.checked_mul(PAGE)?.checked_add(within)?;
-        let end = start.checked_add(len)?;
-        if end > slice.section.pages.checked_mul(PAGE)? {
-            return None;
-        }
+    fn map(slice: &Slice, n: usize, within: usize, len: usize, lock: bool) -> Option<Self> {
+        let bytes = if lock {
+            if within.checked_add(len)? > n.checked_mul(PAGE)? {
+                return None;
+            }
+            let start = slice.index.checked_mul(PAGE)?.checked_add(within)?;
+            let end = start.checked_add(len)?;
+            if end > slice.section.pages.checked_mul(PAGE)? {
+                return None;
+            }
+            Some(start..end)
+        } else {
+            None
+        };
         let view = match slice.section.window(slice.index, n) {
-            Some(at) => Window::Kept(at),
+            Some(at) => Window::Kept(at, slice.section.clone()),
             None => Window::Own(View::map(slice, n)?),
         };
-        let write = SectionWrite::acquire(slice.section.clone(), start..end);
+        let write = bytes.map(|bytes| SectionWrite::acquire(slice.section.clone(), bytes));
         Some(Self {
             view,
             within,
@@ -1144,9 +1177,10 @@ impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
         match &mut self.view {
-            // SAFETY: `map` checked the range, and `_write` keeps the
-            // section alive and excludes overlapping runtime writers.
-            Window::Kept(at) => unsafe {
+            // SAFETY: committed bytes of the section's view, retained by `view`.
+            // With the guard off, callers must exclude overlapping mutable
+            // runtime access as on main; with it on, `_write` excludes it.
+            Window::Kept(at, _) => unsafe {
                 std::slice::from_raw_parts_mut((*at + within) as *mut u8, len)
             },
             Window::Own(view) => &mut view.bytes()[within..within + len],
@@ -4152,6 +4186,56 @@ mod tests {
     }
 
     #[test]
+    fn page_writer_switch_controls_overlap_exclusion() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let enabled = std::env::var_os("LEONIDA_PAGE_WINDOW_LOCK").is_some_and(|v| v == "1");
+        for temporary in [false, true] {
+            for copy in [false, true] {
+                let pages = allocate(2);
+                if temporary {
+                    page_table().pages[&pages[0]].section.window.set(0).unwrap();
+                }
+                let runs = resolve_pages(&pages, PAGE - 2, 4).unwrap();
+                let mut first = runs.window().unwrap();
+                assert_eq!(first._write.is_some(), enabled);
+                assert_eq!(runs.runs[0].0.section.writers.get().is_some(), enabled);
+                first.bytes().fill(17);
+                let second = resolve_pages(&pages, PAGE - 1, 2).unwrap();
+                let (entered, ready) = mpsc::channel();
+                let (finished, received) = mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    entered.send(()).unwrap();
+                    if copy {
+                        assert!(second.write(&[29; 2]));
+                    } else {
+                        let mut window = second.window().unwrap();
+                        assert_eq!(window._write.is_some(), enabled);
+                        window.bytes().fill(29);
+                    }
+                    finished.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                let wait = Duration::from_millis(if enabled { 100 } else { 5_000 });
+                let before_release = received.recv_timeout(wait);
+                // Retain the first window, but no live slice, while the other
+                // writer runs. Release it before joining even on failure.
+                drop(first);
+                worker.join().unwrap();
+                if enabled {
+                    assert!(matches!(before_release, Err(mpsc::RecvTimeoutError::Timeout)));
+                } else {
+                    assert!(before_release.is_ok(), "off must not wait for overlapping windows");
+                }
+                let bytes: Vec<u8> = pages.iter().flat_map(|&page| page_bytes(page)).collect();
+                assert_eq!(&bytes[PAGE - 2..PAGE + 2], &[17, 29, 29, 17]);
+                assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+            }
+        }
+    }
+
+    #[test]
     fn persistent_overlapping_writer_waits_without_blocking_disjoint_bytes() {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -4169,7 +4253,10 @@ mod tests {
                         .set(0)
                         .unwrap();
                 }
-                let mut first = page_window(&pages, offset, 4).unwrap();
+                let mut first = resolve_pages(&pages, offset, 4)
+                    .unwrap()
+                    .window_with_lock(true)
+                    .unwrap();
                 first.bytes().fill(17);
                 let (entered, ready) = mpsc::channel();
                 let (finished, received) = mpsc::channel();
@@ -4177,9 +4264,13 @@ mod tests {
                 let overlap = std::thread::spawn(move || {
                     entered.send(()).unwrap();
                     if copy {
-                        assert!(write_physical(&thread_pages, offset + 1, &[29; 2]));
+                        assert!(resolve_pages(&thread_pages, offset + 1, 2)
+                            .unwrap()
+                            .write_with_lock(&[29; 2], true));
                     } else {
-                        page_window(&thread_pages, offset + 1, 2)
+                        resolve_pages(&thread_pages, offset + 1, 2)
+                            .unwrap()
+                            .window_with_lock(true)
                             .unwrap()
                             .bytes()
                             .fill(29);
@@ -4191,7 +4282,9 @@ mod tests {
                 let (finished, disjoint_done) = mpsc::channel();
                 let thread_pages = pages.clone();
                 let disjoint = std::thread::spawn(move || {
-                    page_window(&thread_pages, offset + 16, 4)
+                    resolve_pages(&thread_pages, offset + 16, 4)
+                        .unwrap()
+                        .window_with_lock(true)
                         .unwrap()
                         .bytes()
                         .fill(41);
@@ -4226,13 +4319,21 @@ mod tests {
         use std::time::Duration;
 
         let pages = allocate(128);
-        let mut held = page_window(&pages, 0, pages.len() * PAGE).unwrap();
-        assert_eq!(held._write.shards, u64::MAX);
+        let mut held = resolve_pages(&pages, 0, pages.len() * PAGE)
+            .unwrap()
+            .window_with_lock(true)
+            .unwrap();
+        assert_eq!(held._write.as_ref().unwrap().shards, u64::MAX);
         held.bytes()[1] = 19;
         let (sent, received) = mpsc::channel();
         let page = pages[0];
         let worker = std::thread::spawn(move || {
-            assert!(page_window(&[page], 1, 0).unwrap().bytes().is_empty());
+            assert!(resolve_pages(&[page], 1, 0)
+                .unwrap()
+                .window_with_lock(true)
+                .unwrap()
+                .bytes()
+                .is_empty());
             sent.send(()).unwrap();
         });
         let result = received.recv_timeout(Duration::from_secs(5));
