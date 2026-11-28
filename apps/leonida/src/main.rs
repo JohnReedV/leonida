@@ -17,6 +17,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod upscaler_path;
+#[cfg(windows)]
+mod x_fsr;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};

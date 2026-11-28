@@ -13,6 +13,11 @@
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
 //!
+//! With `LEONIDA_FSR_DLL` (off by default) and DLSS not upscaling, the
+//! title's upscaler is made by AMD's PC FidelityFX DLL instead where it can
+//! be ([`pc`]); the calls DLSS or frame generation put themselves in front
+//! of go there in place of the title's own DLL.
+//!
 //! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
 //! reads them (DexNom/VIctory, `crates/victory-hle/src/modules/fidelityfx.rs`,
 //! GPL-3.0-or-later), from which they are ported.
@@ -130,6 +135,8 @@ macro_rules! once {
     }};
 }
 
+mod pc;
+
 /// Binds the title's imports of [`LOADER_DLL`] to the functions here when
 /// DLSS or frame generation is on, keeping what `inner` binds them to (the
 /// title's own DLL) for them to call; otherwise binds as `inner` does.
@@ -140,7 +147,7 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(streamline::serving() || pc::redirecting()) {
             return found;
         }
         match (&found, symbol) {
@@ -154,9 +161,25 @@ impl ImportResolver for Interpose<'_> {
 }
 
 /// Keeps `original` as the title's `name` and gives ours, if we have one.
+/// With [`pc::redirecting`], the calls kept go to [`pc`], which keeps the
+/// title's own for the contexts the PC DLL does not make; without DLSS or
+/// frame generation the title's imports go to [`pc`] directly.
 fn interpose(name: &str, original: usize) -> Option<usize> {
     let i = NAMES.iter().position(|n| *n == name)?;
-    ORIGINALS[i].store(original, Relaxed);
+    if pc::redirecting() {
+        pc::keep(i, original);
+        let forward = pc::functions()[i];
+        ORIGINALS[i].store(forward, Relaxed);
+        if !streamline::serving() {
+            tracing::info!(
+                name,
+                "FidelityFX: the title's import goes to the PC DLL (LEONIDA_FSR_DLL)"
+            );
+            return Some(forward);
+        }
+    } else {
+        ORIGINALS[i].store(original, Relaxed);
+    }
     let ours = [
         ffxCreateContext as *const () as usize,
         ffxDestroyContext as *const () as usize,

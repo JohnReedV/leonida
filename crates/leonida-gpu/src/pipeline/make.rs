@@ -38,6 +38,9 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Milliseconds draws have waited for it, all frames together
+    /// ([`wait_cap_ms`]).
+    waited_ms: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -170,6 +173,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            waited_ms: AtomicU64::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -255,6 +259,30 @@ fn wait_budget() -> Duration {
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
+}
+
+/// Waiting allowed for one pipeline over all frames
+/// (`LEONIDA_PIPELINE_WAIT_CAP_MS`; unset or 0: no cap, as before). One that
+/// never gets made otherwise takes the whole budget of every frame: six
+/// ray-traced shadow pipelines on Proton gave 1.8 fps (klbf-lab 4c79ac5,
+/// #120, where the cap is 5000). Past the cap its draws are dropped until it
+/// is made, so it stays off by default.
+fn wait_cap_ms() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_wait_cap(std::env::var("LEONIDA_PIPELINE_WAIT_CAP_MS").ok().as_deref());
+        if cap != u64::MAX {
+            tracing::info!(millis = cap, "host pipeline wait cap per pipeline");
+        }
+        cap
+    })
+}
+
+fn parse_wait_cap(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) | None => u64::MAX,
+        Some(millis) => millis,
+    }
 }
 
 /// As [`wait_budget`], for passes over the screen (`LEONIDA_SCREEN_WAIT_MS`,
@@ -351,6 +379,9 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
+    if !screen && p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
+        return;
+    }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
@@ -382,6 +413,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -652,6 +684,14 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    #[test]
+    fn the_wait_cap_is_off_unless_set() {
+        assert_eq!(parse_wait_cap(None), u64::MAX);
+        assert_eq!(parse_wait_cap(Some("0")), u64::MAX);
+        assert_eq!(parse_wait_cap(Some("soon")), u64::MAX);
+        assert_eq!(parse_wait_cap(Some(" 5000 ")), 5000);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

@@ -437,6 +437,11 @@ fn clamp_into(
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
+    list.begin_command();
+    list.buffer_state(src.0, crate::host::BUFFER_READ);
+    if let Some((count, _)) = count {
+        list.buffer_state(count, crate::host::BUFFER_READ);
+    }
     let before = list.indirect_state(dst);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
@@ -506,10 +511,11 @@ fn record_clamp_as(
     };
     let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving
-    // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
+    // count, scratch destination, and budget buffers. `src` and `count` are
+    // in `GENERIC_READ` (by implicit buffer promotion, or moved there above
+    // with `LEONIDA_BUFFER_STATES`) while `dst` transitions
+    // `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving it out of
+    // `INDIRECT_ARGUMENT` orders this clamp's writes after every
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     // Diagnostics: counted; `LEONIDA_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
@@ -591,11 +597,14 @@ pub(crate) fn open_batch(
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    list.begin_command();
+    list.buffer_state(source.1, crate::host::BUFFER_READ);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
+            list.buffer_state(buffer, crate::host::BUFFER_READ);
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }

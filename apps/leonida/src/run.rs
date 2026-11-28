@@ -34,7 +34,7 @@ fn run_title(
     leonida_hle::modules::lifecycle::wait_for_previous();
     let cfg = leonida_core::Config::load()?;
     crate::graphics::initialize(&cfg)?;
-    let upscaler = start_dlss(&cfg, &console)?;
+    let upscaler = start_dlss(&cfg, &console)?.or_else(|| crate::x_fsr::mode(&console));
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = leonida_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
