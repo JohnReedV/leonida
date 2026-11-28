@@ -61,11 +61,15 @@ user's own file.
 `cargo test -p leonida-gpu ambient` on an RTX 3060 Ti 8 GB, driver 621.24: the five passes compile
 with the system's compiler and the host takes their pipelines.
 
-Four `scripts/measure-run.ps1` runs of the diagnostics build in one series, off and on taking turns,
-after one that warmed the caches and is not counted. Ryzen 7 5800X, RTX 3060 Ti 8 GB, driver 621.24.
-Off is `-Profile nvidia-code-tables,nvidia-8gb`; on adds an opt-in `ambient` profile with
-`LEONIDA_AMBIENT=1` and the programs. Figures are `summary.txt`'s, the medians of the frame lines
-from 420 s on, in ms:
+Measured on `192eec8` (branch based on `main` `40aaa84`), the diagnostics build, on a Ryzen 7
+5800X with an RTX 3060 Ti 8 GB, driver 621.24, `series-x`. The display mode reported to the title
+was the default 3840x2160 (no `LEONIDA_DISPLAY_MODE`); the title's own render size was not
+recorded. Six `scripts/measure-run.ps1` runs, three pairs with off and on taking turns: 01 to 04 in
+one series after a run that warmed the caches and is not counted, 05 and 06 in a second. The
+player was moved by hand through the world at a different pace in each run, so the scene differs
+between runs. Off is `-Profile nvidia-code-tables,nvidia-8gb`; on adds an opt-in `ambient` profile
+with `LEONIDA_AMBIENT=1` and the programs, and the two differ in nothing else. Figures are
+`summary.txt`'s, the medians of the frame lines from 420 s on, in ms:
 
 | run | frame | median frame | on the GPU | preparing | copying back | draws |
 |---|---|---|---|---|---|---|
@@ -73,34 +77,42 @@ from 420 s on, in ms:
 | 02 on | 208.2 | 185 | 48.4 | 102.2 | 50.6 | 3196 |
 | 03 off | 247.9 | 209 | 46.1 | 122.7 | 52.6 | 3126 |
 | 04 on | 154.6 | 150 | 51.0 | 76.0 | 34.4 | 3399 |
+| 05 off | 153.4 | 155 | 45.2 | 85.1 | 48.0 | 5598 |
+| 06 on | 178.5 | 174 | 51.6 | 93.6 | 50.2 | 8173 |
 
-- The stand-in ran in both on runs (the log has its first lines for both programs and no line
-  saying it did not run) and in neither off run. No run lost the device, and measure-run's
-  crash-report check found nothing.
+- The stand-in ran in every on run (the log has its first lines for both programs and no line
+  saying it did not run) and in no off run. No run lost the device, and measure-run's crash-report
+  check found nothing.
 - Its cost on the frame could not be told apart from the spread between runs: the frame is mostly
-  preparing and copying back on this machine, and the two pairs differ in opposite directions
-  (+51 ms, then -93 ms).
-- The time on the GPU is the one figure that moves the same way in both pairs: 3.4 and 4.9 ms more
-  with it. Over the whole of each run (the log's frame lines, loading included) the difference is
-  -0.2 and +1.3 ms, so a few milliseconds at most.
-- The draws differ between runs because the scene does, not because of the stand-in, which adds
-  compute passes only.
+  preparing and copying back on this machine, and the pairs moved +51, -93 and +25 ms.
+- The time on the GPU was higher with it in all three pairs: 3.4, 4.9 and 6.4 ms, or 8 to 14 % more
+  of the card's time. Over the whole of each run (the log's frame lines, loading included) the
+  differences are -0.2, +1.3 and +2.4 ms. That points to a real cost of a few milliseconds on this
+  card, but with the scene differing between runs it is not a clean measurement.
+- The draws differ between runs because the scene does (06 drew 46 % more than 05), not because of
+  the stand-in, which adds compute passes only.
 
-The shots taken 600 and 1000 frames after the world's first frame, compared by eye. The player was
-moved by hand, at a different pace in each run, so the two shots in a pair show similar places at
-similar times, not the same view:
+The shots taken 600 and 1000 frames after the world's first frame (05 and 06 also at 1500),
+compared by eye; the two shots in a pair show similar places at similar times, not the same view:
 
-- At frame 600, in both pairs, the scene is brighter with the stand-in where it was close to black
-  without it. In the first pair the gain was mostly on the characters, and light through a window
-  showed that was missing without it. In the second pair it covered the characters and their
-  surroundings.
-- The player's character was drawn with black surfaces in both off runs and in neither on run.
+- At frame 600, in the first two pairs, the scene is brighter with the stand-in where it was close
+  to black without it. In the first pair the gain was mostly on the characters, and light through
+  a window showed that was missing without it. In the second pair it covered the characters and
+  their surroundings.
+- Faces and characters, a partial gain. With it off, the player's character was drawn with black
+  surfaces in 01 and 03, and in 05 every character's face was black for the whole run. With it on,
+  the player's character was not black in 02 or 04. In 06 the player's face was black about half
+  the time, coming and going, and some other characters' faces were black while others were right.
+  What decides when a face stays black was not found.
 - At frame 1000 the views match less well and the difference is smaller. With the stand-in the
   scene looks less hazy and less yellow rather than simply brighter, and in the first pair a little
   darker.
-- In the second pair, some surfaces (doors along a corridor) had their textures in the off run
-  and were black in the on run. One pair cannot say whether the stand-in or textures still arriving
-  caused it: in the first pair the walls had no textures in either run.
+- Doors along a corridor that were textured in 03 were black in 04. In 05 and 06 the doors and the
+  corridor were textured in both runs (much darker in 05, some too dark to tell whether they were
+  drawn), so 04 most likely caught textures still arriving, not the stand-in.
+- In 06, looking straight at a sunbeam through a window washed the picture out until the camera
+  turned away, and the frame rate dropped while it lasted. In 05, moving the camera changed the
+  light little.
 
 Upstream's ray-tracing document puts the estimate at next to nothing a frame, against some 40 ms
 more of the card's time a frame for the builder. The builder was not measured here.
@@ -117,6 +129,9 @@ more of the card's time a frame for the builder. The builder was not measured he
   very bright towards a window (what the title's program left counts up to a fixed four times the
   estimate; `MOST`), and the stand-in's light feeding back into itself (the light it averages is
   the frame before's, which already holds its own; `ONCE`).
+- Looking straight at a sunbeam through a window washed the picture out, with frame drops, until
+  the camera turned away: seen in one run with it on (06) and not with it off. It matches the air's
+  light (`AIR`) and the fixed bound (`MOST`) above; whether either fixes it is untested.
 
 ## How to try it
 
