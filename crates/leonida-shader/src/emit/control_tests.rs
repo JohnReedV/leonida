@@ -2,20 +2,6 @@ use super::*;
 use crate::emit::bitcode::execute;
 use crate::native::ComputeIo;
 
-struct AbortMode(Option<bool>);
-
-impl AbortMode {
-    fn set(on: bool) -> Self {
-        Self(LOOP_ABORT_FOR_TESTS.replace(Some(on)))
-    }
-}
-
-impl Drop for AbortMode {
-    fn drop(&mut self) {
-        LOOP_ABORT_FOR_TESTS.set(self.0);
-    }
-}
-
 /// The latch is before both headers in machine-code order. Its conditional
 /// branch chooses the inner header; fallthrough chooses the outer header.
 /// Both are back edges in reverse postorder, without copying any title code.
@@ -37,7 +23,6 @@ fn with_lower(words: &[u32], test: impl FnOnce(Lower<'_>)) {
 }
 
 fn with_stage(words: &[u32], pixel: bool, test: impl FnOnce(Lower<'_>)) {
-    let _mode = AbortMode::set(LOOP_ABORT_FOR_TESTS.get().unwrap_or(true));
     let native = NativeProgram {
         stage: if pixel { HwStage::Ps } else { HwStage::Cs },
         wave64: false,
@@ -204,71 +189,20 @@ fn a_self_loop_and_outer_back_edge_count_only_the_selected_loop() {
 }
 
 #[test]
-fn default_single_back_edge_keeps_its_forward_exit_at_the_limit() {
-    let _mode = AbortMode::set(false);
+fn single_back_edge_keeps_its_forward_exit_at_the_limit() {
     for (condition, branch) in [(0xBF06_8000, 0xBF85_FFFE), (0xBF07_8000, 0xBF84_FFFE)] {
         let words = [0xBE80_0380, condition, branch, 0xBF81_0000];
         with_lower(&words, |lower| {
             execute::check_phis(&lower.s.m);
             let result = execute::run(&lower.s.m, 100_000);
-            assert!(lower.abort.is_none());
+            assert!(
+                lower.abort.is_none(),
+                "the original forward exit remains available"
+            );
             assert_eq!(result.blocks.last(), lower.block.last().unwrap().as_ref());
             assert_eq!(result.blocks.len(), 4098);
         });
     }
-}
-
-#[test]
-fn exhausted_single_back_edge_aborts_instead_of_entering_the_forward_path() {
-    for pixel in [false, true] {
-        for (condition, branch) in [(0xBF06_8000, 0xBF85_FFFE), (0xBF07_8000, 0xBF84_FFFE)] {
-            let words = [0xBE80_0380, condition, branch, 0xBF81_0000];
-            with_stage(&words, pixel, |lower| {
-                execute::check_phis(&lower.s.m);
-                let result = execute::run(&lower.s.m, 100_000);
-                assert_eq!(result.blocks.last(), lower.abort.as_ref());
-                assert!(!result.blocks.contains(&lower.block.last().unwrap().unwrap()));
-                assert_eq!(result.discarded, pixel);
-            });
-        }
-    }
-}
-
-#[test]
-fn an_untaken_back_edge_still_takes_its_original_forward_path() {
-    for (condition, branch) in [(0xBF07_8000, 0xBF85_FFFE), (0xBF06_8000, 0xBF84_FFFE)] {
-        let words = [0xBE80_0380, condition, branch, 0xBF81_0000];
-        with_lower(&words, |lower| {
-            execute::check_phis(&lower.s.m);
-            let result = execute::run(&lower.s.m, 100);
-            assert_eq!(result.blocks.last(), lower.block.last().unwrap().as_ref());
-            assert_ne!(result.blocks.last(), lower.abort.as_ref());
-            assert!(!result.discarded);
-        });
-    }
-}
-
-#[test]
-fn an_exhausted_inner_loop_does_not_restart_its_budget_in_the_outer_loop() {
-    let words = [
-        0xBE80_0380, // s_mov_b32 s0, 0
-        0xBE81_0380, // s_mov_b32 s1, 0
-        0x8100_8100, // outer: s_add_i32 s0, s0, 1
-        0xBF06_8001, // inner: s_cmp_eq_u32 s1, 0
-        0xBF85_FFFE, // s_cbranch_scc1 inner
-        0xBF04_8300, // s_cmp_lt_i32 s0, 3
-        0xBF85_FFFB, // s_cbranch_scc1 outer
-        0xBF81_0000,
-    ];
-    with_lower(&words, |lower| {
-        execute::check_phis(&lower.s.m);
-        let result = execute::run(&lower.s.m, 100_000);
-        assert_eq!(result.blocks.last(), lower.abort.as_ref());
-        let outer = lower.x.p.blocks.iter().position(|b| b.offset == 8).unwrap();
-        let value = lower.x.p.blocks[outer].insts[0].write(Reg::S(0)).unwrap();
-        let Val::I32(value) = lower.vals[&value] else { panic!("integer register") };
-        assert_eq!(result.values[&value], 1, "the outer loop must not resume");
-    });
 }
 
 #[test]

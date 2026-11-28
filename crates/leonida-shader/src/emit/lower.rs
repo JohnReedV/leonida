@@ -460,27 +460,6 @@ struct Lower<'a> {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
-/// `LEONIDA_LOOP_ABORT=1`: terminate an invocation when a conditional
-/// back edge exhausts its existing budget, rather than taking the other
-/// title branch. Off by default: early termination can change the picture
-/// and must be playtested per host. The shader cache keys on the switch.
-fn abort_conditional_loops() -> bool {
-    #[cfg(test)]
-    if let Some(on) = LOOP_ABORT_FOR_TESTS.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_LOOP_ABORT").is_some_and(|v| v == "1"))
-}
-
-#[cfg(test)]
-thread_local! {
-    static LOOP_ABORT_FOR_TESTS: std::cell::Cell<Option<bool>> = const {
-        std::cell::Cell::new(None)
-    };
-}
-
-
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -11533,32 +11512,34 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
-                // Two back edges have no forward exit: always guard the selected
-                // edge. For one back edge, the opt-in abort mode also prevents
-                // its forward path from re-entering an outer loop with a fresh budget.
-                let separate = abort_conditional_loops()
-                    || back(self, taken) && back(self, not_taken);
-                let cond = if !separate && back(self, taken) {
+                if back(self, taken) && back(self, not_taken) {
+                    // Neither destination is a loop exit. Count the selected edge in
+                    // its own block; changing `cond` would enter the other loop when
+                    // this one expires and leave its counter without an incoming value.
+                    let t = self.guarded_back_edge(b, taken);
+                    let f = if taken == not_taken {
+                        t
+                    } else {
+                        self.guarded_back_edge(b, not_taken)
+                    };
+                    self.tail[b] = Some(self.cur);
+                    self.s.m.terminate(self.cur, Term::CondBr(cond, t, f));
+                    return Ok(());
+                }
+                // (No `xor` of a compare: a loop exit testing one hung the
+                // AMD driver.)
+                let cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if !separate && back(self, not_taken) {
+                } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
                 };
-                let t = if separate && back(self, taken) {
-                    self.guarded_back_edge(b, taken)
-                } else {
-                    self.edge(b, taken)
-                };
-                let f = if taken == not_taken {
-                    t
-                } else if separate && back(self, not_taken) {
-                    self.guarded_back_edge(b, not_taken)
-                } else {
-                    self.edge(b, not_taken)
-                };
+                // Critical edges get a block of their own, so loops have
+                // dedicated exits and preheaders as DXC emits them.
+                let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
                 for (to, via) in [(taken, t), (not_taken, f)] {
                     if !back(self, to) {
                         // From an edge block, or from here.
