@@ -122,7 +122,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_pixel_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -378,6 +378,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.extend_from_slice(&lower::halves::host_pixel_wave().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -3318,6 +3319,32 @@ mod barycentric_tests {
         let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
         assert!(rw.contains(&0b110), "{rw:?}");
         validate(&shader);
+    }
+
+    /// A wave32 pixel program counting the lanes of a compare (`s_bcnt1` of VCC): with
+    /// `LEONIDA_PS_HALVES=1` on a host that may run it in waves of 64 the count is of this lane's
+    /// half (a different, valid translation); without the switch, or on a 32-lane host, it is
+    /// translated as before. From klbf-lab 8b0bed5.
+    #[test]
+    fn a_wave32_pixel_ballot_on_a_64_lane_host_is_taken_per_half() {
+        use super::lower::halves::with_pixel_wave;
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0x7C08_00F0, // v_cmp_gt_f32 vcc, 0.5, v0
+            0xBE80_0F6A, // s_bcnt1_i32_b32 s0, vcc_lo
+            0x7E04_0200, // v_mov_b32 v2, s0
+            e0,
+            e1,
+            0xBF81_0000,
+        ];
+        let at = |lanes, on| with_pixel_wave(lanes, on, || pixel(&words, PERSP_CENTER)).unwrap();
+        let plain = at(0, false);
+        let halves = at(64, true);
+        validate(&plain);
+        validate(&halves);
+        assert_ne!(plain.dxil, halves.dxil, "no per-half ballot");
+        assert_eq!(at(64, false).dxil, plain.dxil, "changed without the switch");
+        assert_eq!(at(32, true).dxil, plain.dxil, "changed on a 32-lane host");
     }
 
     /// `LEONIDA_NAN_GUARD` (klbf-lab 038c455): a float colour export is guarded only with the

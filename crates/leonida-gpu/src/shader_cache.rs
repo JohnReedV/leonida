@@ -65,6 +65,8 @@ const KEYED: &[&str] = &[
     "LEONIDA_SIZE_HANDLE",
     "LEONIDA_I64_SPLIT",
     "LEONIDA_NAN_GUARD",
+    // wave32 pixel and vertex programs per half wave (`emit/halves.rs`)
+    "LEONIDA_PS_HALVES",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -462,6 +464,7 @@ mod tests {
             "LEONIDA_SIZE_HANDLE",
             "LEONIDA_I64_SPLIT",
             "LEONIDA_NAN_GUARD",
+            "LEONIDA_PS_HALVES",
         ] {
             assert!(KEYED.contains(&name), "{name}");
         }

@@ -148,12 +148,13 @@
       "name": "amd",
       "opt_in": true,
       "match": { "vendor": "amd" },
-      "measured": "Not measured on AMD by us: we have no AMD card. Opt-in for players with an AMD card (never applied by its match alone): workarounds from PastiiJay/klbf-lab for AMD's shader compiler and driver, each off without this profile. On an RTX 3080 12 GB they were only shown not to break the tests. If you try it, please report your card, driver, frame times and any crash in an issue, with and without the profile. LEONIDA_ANNOTATE_LOCAL, LEONIDA_SIZE_HANDLE, LEONIDA_I64_SPLIT and LEONIDA_NAN_GUARD: see docs/notes/2026-11-28-amd-shader-workarounds.md.",
+      "measured": "Not measured on AMD by us: we have no AMD card. Opt-in for players with an AMD card (never applied by its match alone): workarounds from PastiiJay/klbf-lab for AMD's shader compiler and driver, each off without this profile. On an RTX 3080 12 GB they were only shown not to break the tests. If you try it, please report your card, driver, frame times and any crash in an issue, with and without the profile. LEONIDA_ANNOTATE_LOCAL, LEONIDA_SIZE_HANDLE, LEONIDA_I64_SPLIT and LEONIDA_NAN_GUARD: see docs/notes/2026-11-28-amd-shader-workarounds.md. LEONIDA_PS_HALVES (acts only on cards whose pixel waves are 64 lanes): see docs/notes/2026-11-28-ps-halves.md.",
       "env": {
         "LEONIDA_ANNOTATE_LOCAL": "1",
         "LEONIDA_SIZE_HANDLE": "1",
         "LEONIDA_I64_SPLIT": "1",
-        "LEONIDA_NAN_GUARD": "1"
+        "LEONIDA_NAN_GUARD": "1",
+        "LEONIDA_PS_HALVES": "1"
       }
     }
   ]
