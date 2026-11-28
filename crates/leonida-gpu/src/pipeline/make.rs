@@ -335,7 +335,10 @@ fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits {
+        // A graphics pipeline from the plain description has no state either;
+        // it is refused, but only after its stages are translated.
+        let compute = p.graphics.is_none() && p.shaders.iter().all(|s| s.stage == "compute");
+        if compute && compute_waits {
             // Made here, or waited for while a worker makes it.
             #[cfg(feature = "diagnostics")]
             let started = Instant::now();
@@ -833,6 +836,21 @@ mod tests {
         assert!(ready_as(&p, true).is_none());
         assert!(matches!(p.made.get(), Some(None)));
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// A graphics pipeline from the plain description has no graphics state
+    /// either, but it is no compute pipeline: with the compute wait on, its
+    /// draw still waits within the budget and is not made on the asking thread.
+    #[test]
+    fn a_pending_draw_pipeline_without_state_keeps_the_budget() {
+        let vs = super::super::shader("vertex", b"compute-wait-vertex-only-test");
+        let mut p = Pending::new(vec![vs], None);
+        p.key = "pending-draw-pipeline-test".to_owned();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+
+        assert!(ready_as(&p, true).is_none());
+        assert!(p.made.get().is_none());
     }
 
     #[test]
