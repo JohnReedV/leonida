@@ -3872,11 +3872,15 @@ mod tests {
         let mut window = page_window(&pages, 0, 1).unwrap();
 
         assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
-        assert!(page_window(&pages, 0, 1).is_none());
+        // Page numbers may be reused immediately, including by parallel
+        // tests. The old window must retain its section, not look it up.
+        let replacement = allocate(1);
         window.bytes()[0] = 0x5a;
+        assert_eq!(page_bytes(replacement[0])[0], 0);
         assert!(weak.upgrade().is_some());
         drop(window);
         assert!(weak.upgrade().is_none());
+        assert_eq!(XMemFreePhysicalPages(1, replacement.as_ptr()), 1);
     }
 
     #[test]

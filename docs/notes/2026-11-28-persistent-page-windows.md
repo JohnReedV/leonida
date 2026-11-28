@@ -51,3 +51,24 @@ benchmark in each suite). All six new regressions also pass with `LEONIDA_SECTIO
 The full memory suite in that mode has two existing lazy-mapping test failures; each was
 reproduced separately on `47ed7c5` without this fix. Those tests require the feature that the
 switch disables. The DirectStorage suite passes in fallback mode too.
+
+## CPU cost
+
+Four alternating baseline/candidate pairs of the existing ignored `map_bench`, optimized
+`diag` builds with Rust 1.98.1, pinned to logical CPUs 2, 4, 6 and 8. It runs 24 synthetic
+writers for three seconds without and then with concurrent title mapping. Our game tests
+and compiler were stopped during the measurements. Baseline is `47ed7c5`; candidate
+production code is `e48561a`. These are stress-test rates on the host above, not game FPS.
+
+| Median over four runs | Main | With exclusion |
+|---|---:|---:|
+| Writes/s without concurrent mapping | 2,572,085 | 2,468,661 |
+| Writes/s with concurrent mapping | 2,281,530 | 2,197,609 |
+| Lookup/notification us, without concurrent mapping | 3.55 | 4.00 |
+| Lookup/notification us, with concurrent mapping | 4.50 | 5.10 |
+| Background mappings/s in the concurrent case | 64,086 | 55,211 |
+
+Write throughput was 4.0% and 3.7% lower in this deliberately contended benchmark. The fix
+has a measurable CPU cost; it does not claim a speedup over current main. Independent lock
+groups keep unrelated writers concurrent while enforcing the exclusivity required by the
+shared mutable slices. Gameplay impact remains unmeasured.
