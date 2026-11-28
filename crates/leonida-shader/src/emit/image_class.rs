@@ -266,7 +266,6 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
-            independent_waves: None,
         })
     }
 
@@ -276,7 +275,9 @@ mod tests {
             let bad = HashMap::new();
             let mut lower = Lower::new(parts, &bad);
             lower.uint_images = true;
-            lower.body().unwrap_or_else(|_| panic!("authored lowering"));
+            lower
+                .body(false)
+                .unwrap_or_else(|_| panic!("authored lowering"));
             assert_eq!(
                 lower.image_bindings,
                 [ImageBinding {
@@ -302,6 +303,27 @@ mod tests {
         });
     }
 
+    #[test]
+    fn ordered_image_access_keeps_the_existing_rov_path() {
+        with_parts(&program(), |parts| {
+            let bad = HashMap::new();
+            let mut lower = Lower::new(parts, &bad);
+            lower.uint_images = true;
+            for (b, block) in parts.p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if matches!(inst.name(), "image_load" | "image_store") {
+                        lower.ordered.insert((b, i));
+                    }
+                }
+            }
+            lower
+                .body(false)
+                .unwrap_or_else(|_| panic!("ordered lowering"));
+            assert!(lower.image_bindings.is_empty());
+            assert_ne!(lower.s.flags & flags::ROVS, 0);
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn sdk_rejects_incomplete_typed_store_mask() {
@@ -316,11 +338,17 @@ mod tests {
             let bad = HashMap::new();
             let mut lower = Lower::new(parts, &bad);
             lower.uint_images = true;
-            lower.body().unwrap_or_else(|_| panic!("authored lowering"));
-            super::super::super::bitcode::execute::force_incomplete_typed_store_mask(&mut lower.s.m);
+            lower
+                .body(false)
+                .unwrap_or_else(|_| panic!("authored lowering"));
+            super::super::super::bitcode::execute::force_incomplete_typed_store_mask(
+                &mut lower.s.m,
+            );
             lower.s.finish()
         });
-        let error = validator.validate(&mut broken).expect_err("DXIL must reject the mask");
+        let error = validator
+            .validate(&mut broken)
+            .expect_err("DXIL must reject the mask");
         assert!(
             error.contains("store on typed uav must write to all four components of the UAV"),
             "unexpected validator error: {error}"
@@ -347,7 +375,7 @@ mod tests {
             let bad = HashMap::new();
             let mut lower = Lower::new(parts, &bad);
             lower.uint_images = true;
-            lower.body().unwrap_or_else(|e| match e {
+            lower.body(false).unwrap_or_else(|e| match e {
                 Stop::Fail(e) => panic!("EXEC program: {e}"),
                 Stop::Retry(_, why) => panic!("EXEC retry: {why}"),
             });
@@ -364,7 +392,7 @@ mod tests {
         with_parts(&program(), |parts| {
             let bad = HashMap::new();
             let original = Lower::new(parts, &bad)
-                .run()
+                .run(false)
                 .unwrap_or_else(|_| panic!("legacy"));
             let off = lower_with_image_classes(parts, false).unwrap();
             assert_eq!(off.dxil, original.dxil);
@@ -379,7 +407,9 @@ mod tests {
     fn static_image_selection_does_not_use_declared_stride() {
         let mut native = program();
         let emit = |native: &NativeProgram| {
-            with_parts(native, |parts| lower_with_image_classes(parts, true).unwrap())
+            with_parts(native, |parts| {
+                lower_with_image_classes(parts, true).unwrap()
+            })
         };
         let expected = emit(&native);
         assert_eq!(expected.image_bindings.len(), 1);
@@ -420,7 +450,7 @@ mod tests {
             let mut lower = Lower::new(parts, &bad);
             lower.uint_images = true;
             lower
-                .body()
+                .body(false)
                 .unwrap_or_else(|_| panic!("static-offset program"));
             assert_eq!(lower.image_bindings[0].dword, 16);
             let src = lower
@@ -540,7 +570,6 @@ mod tests {
                 st: parts.st,
                 io: parts.io,
                 mesh_stride: 0,
-                independent_waves: None,
             };
             let waterfall = Lower::new(&changed, &bad);
             assert!(waterfall.image_binding(&src, true).is_none());

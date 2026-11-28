@@ -152,7 +152,6 @@ fn shader_for(input_kind: ResourceType, store: Store) -> emit::HostShader {
     let container = Container::parse(&header).expect("authored empty container");
     let shader = emit::emit(&container, &native, &program, &cfg, &io, &resources)
         .expect("public image-load and image-store emission");
-    assert!(shader.independent_waves.is_none());
     assert!(shader.root_cbvs.is_empty());
     assert!(shader.root_srvs.is_empty());
     assert!(shader.root_uavs.is_empty());
@@ -179,7 +178,9 @@ fn validated_volume_shaders() -> Vec<(Store, [emit::HostShader; 2])> {
         .expect("SDK validator required: set LEONIDA_DXIL_VALIDATOR to dxil.dll");
     eprintln!(
         "uint-image SDK validator: {}",
-        path.as_deref().unwrap_or_else(|| std::path::Path::new("dxil.dll")).display()
+        path.as_deref()
+            .unwrap_or_else(|| std::path::Path::new("dxil.dll"))
+            .display()
     );
 
     let programs: Vec<_> = [Store::Computed, Store::Runtime]
@@ -189,15 +190,20 @@ fn validated_volume_shaders() -> Vec<(Store, [emit::HostShader; 2])> {
             let shaders = [ResourceType::Srv, ResourceType::Uav].map(|kind| {
                 let mut shader = shader_for(kind, store);
                 assert_eq!(shader.image_bindings.len(), 2);
-                validator.validate(&mut shader.dxil).unwrap_or_else(|error| {
-                    panic!("SDK rejected authored {store:?} {kind:?} shader: {error}")
-                });
+                validator
+                    .validate(&mut shader.dxil)
+                    .unwrap_or_else(|error| {
+                        panic!("SDK rejected authored {store:?} {kind:?} shader: {error}")
+                    });
                 shader
             });
             (store, shaders)
         })
         .collect();
-    eprintln!("uint-image SDK validated {} authored shaders", programs.len() * 2);
+    eprintln!(
+        "uint-image SDK validated {} authored shaders",
+        programs.len() * 2
+    );
     programs
 }
 

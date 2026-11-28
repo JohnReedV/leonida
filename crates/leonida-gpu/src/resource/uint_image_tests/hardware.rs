@@ -470,7 +470,26 @@ fn run(store: Store, [srv, uav]: [HostShader; 2]) {
     assert_eq!(descriptors.image_class(first, false), IMAGE_CLASS_LEGACY);
     descriptors.make_at(first, &input_view);
     assert_eq!(descriptors.image_class(first, false), IMAGE_CLASS_R32_UINT);
-    descriptors.release(first, 6);
+    // The per-recording descriptor cache must preserve the final native class
+    // on both its first construction and a copy of the already-made view.
+    let mut record = [0u64; 4];
+    let handle = record.as_mut_ptr() as u64;
+    crate::descriptor::create_srv(
+        std::ptr::null(),
+        input_owner.0,
+        &[42, 8, 5768, 0, 0, 1, 0, 0, 0, 0],
+        handle,
+    );
+    let words = crate::descriptor::record_at(handle).unwrap();
+    for index in [first, first + 1] {
+        assert!(descriptors.make_listed(1, words, index).is_some());
+        assert_eq!(descriptors.image_class(index, false), IMAGE_CLASS_R32_UINT);
+        descriptors.make_null(index);
+        assert_eq!(descriptors.image_class(index, false), IMAGE_CLASS_LEGACY);
+        assert!(descriptors.make_listed(1, words, index).is_some());
+        assert_eq!(descriptors.image_class(index, false), IMAGE_CLASS_R32_UINT);
+    }
+    descriptors.release(descriptors.id(), first, 6);
     for index in first..first + 6 {
         for uav in [false, true] {
             assert_eq!(descriptors.image_class(index, uav), IMAGE_CLASS_LEGACY);

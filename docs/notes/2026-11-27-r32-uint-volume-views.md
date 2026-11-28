@@ -32,7 +32,7 @@ the two authored disabled emissions remained byte-identical to the base. The exp
 64-DWORD check also applies with the switch off and rejects root signatures that already
 exceed the native limit. No descriptor allocation is pinned by this feature when it is off.
 
-## Measurements
+## Measurements before UP-5
 
 Core i9-14900KS, 64 GB RAM, RTX 5090, NVIDIA 580.173.02, Proton 11.0. The actual Vulkan
 device was checked separately from DXGI's reported adapter identity. The device test used
@@ -130,3 +130,17 @@ other rendering TODO rows remain open.
 No existing TODO row is closed by this narrowly scoped fix. All programs and values in
 the committed regression tests are original; game-derived captures and shader output
 remain outside the repository.
+
+## Current-main adaptation (2026-11-28)
+
+Main `47ed7c5` still types ordinary image accesses as float. The correction is
+ported to its new lowerer without restoring the removed split-wave implementation.
+Its counted dispatches and rasterizer-ordered image accesses retain the upstream
+paths; ordered accesses are excluded from integer classification.
+
+Private descriptor ownership now includes the native heap identity. The new
+per-recording descriptor cache carries the class of the final native view through
+both initial construction and later copies. Native descriptor overwrites still
+invalidate it. The cache format is versioned separately and the opt-in switch is
+included in the current translator fingerprint. These are adaptations to UP-5,
+not evidence that the historical gameplay artifact was corrected.

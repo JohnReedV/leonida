@@ -12,6 +12,11 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+mod image_watch;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use leonida_gpu::frame_phase;
+pub use leonida_gpu::frames_begun;
+
 pub mod modules;
 mod registry;
 pub mod runtime;
@@ -19,6 +24,16 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use leonida_gpu::console;
+/// DLSS and frame generation (`LEONIDA_DLSS`, `LEONIDA_FRAMEGEN`).
+#[cfg(windows)]
+pub use leonida_gpu::streamline;
+#[cfg(windows)]
+pub use leonida_gpu::reserve_upload_space;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use leonida_gpu::replay;
+
+#[cfg(windows)]
+pub use leonida_gpu::pipeline::known as known_pipelines;
 
 use leonida_loader::{ImportResolver, Provenance, Resolution};
 use leonida_pe::ImportSymbol;
@@ -119,5 +134,31 @@ mod tests {
             ),
             Some(Provenance::Hle)
         );
+    }
+
+    // VIctory #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
+    // outside the host policy (its own `ws2_32` imports would be a network
+    // path `modules::net` never sees).
+    #[test]
+    fn the_rpc_runtime_is_implemented_here() {
+        let r = HleResolver::new(HostPolicy::none());
+        for call in [
+            "UuidCreate",
+            "UuidCreateSequential",
+            "UuidFromStringA",
+            "UuidFromStringW",
+            "UuidToStringA",
+            "UuidToStringW",
+            "RpcStringFreeA",
+            "RpcStringFreeW",
+        ] {
+            assert_eq!(
+                r.classify("rpcrt4.dll", &name(call)),
+                Some(Provenance::Hle),
+                "{call}"
+            );
+        }
+        // A call we do not implement is not passed to the host either.
+        assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
