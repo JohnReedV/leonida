@@ -1050,6 +1050,9 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = adapter.as_ref() {
+            segments::log(adapter);
+        }
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -4033,6 +4036,7 @@ pub(crate) mod indirects;
 mod font;
 mod panel;
 mod place;
+mod segments;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5574,10 +5578,19 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        // An aperture segment near its limit (`LEONIDA_SEGMENT_TIGHT`): every
+        // flight lands as it is sent, and idle lists and preludes past a few go.
+        let tight = self.adapter.as_ref().is_some_and(segments::tight);
+        if tight {
+            crate::list::trim_idle();
+            segments::trim_preludes();
+        }
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
+        } else if tight {
+            self.settle(&mut submitted, WHY_MOST);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());

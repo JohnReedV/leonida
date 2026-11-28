@@ -340,6 +340,30 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
     pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
+/// Host lists kept idle while an aperture segment of the card's memory is
+/// near its limit (`LEONIDA_SEGMENT_TIGHT`, `crate::host::segments`).
+#[cfg(windows)]
+const IDLE_WHEN_TIGHT: usize = 64;
+
+/// Lets idle host lists past [`IDLE_WHEN_TIGHT`] go, and their allocators'
+/// command memory with them: on an RX 6700 XT that memory lies in a 2 GB
+/// aperture segment. They have run and been reset. From klbf-lab 680c779.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() <= IDLE_WHEN_TIGHT {
+            return;
+        }
+        let gone = idle.0.split_off(IDLE_WHEN_TIGHT);
+        idle.1 -= gone.iter().map(|Idle(_, bytes, _)| bytes).sum::<u64>();
+        gone
+    };
+    TRIMMED_LISTS.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // (Outside the lock: freeing lists takes the graphics kernel's time.)
+    drop(gone);
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
