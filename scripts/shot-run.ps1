@@ -18,6 +18,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# The gpu crate from UP-5 has no frame shots yet (TODO C-8): take this out when they are back.
+throw 'Frame shots (LEONIDA_SHOT) are not on this build yet (TODO C-8). For pictures of whole frames use scripts\measure-run.ps1 (LEONIDA_CAPTURE).'
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'leonida-settings.ps1')
 $environmentBefore = Save-LeonidaEnvironment
