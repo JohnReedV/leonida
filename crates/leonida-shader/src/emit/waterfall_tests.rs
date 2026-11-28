@@ -78,6 +78,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
+        image_bindings: lowered.image_bindings,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
@@ -377,6 +378,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             .map(|&w| super::StaticSampler::from_words(w))
             .collect();
         let shader = HostShader {
+            image_bindings: Vec::new(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

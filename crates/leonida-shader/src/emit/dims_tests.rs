@@ -89,6 +89,7 @@ fn translated() -> HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
+        image_bindings: l.image_bindings,
         samplers: l.samplers,
         static_samplers: Vec::new(),
         root_cbvs: l.root_cbvs,

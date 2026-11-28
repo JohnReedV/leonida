@@ -28,6 +28,7 @@ console does (no hitch when something is seen for the first time, no late or blu
 
 | ID | Task | Where | Needs |
 |----|------|-------|-------|
+| R-11 | Preserve integer bits in explicit R32_UINT volume views used during cutscenes. Validate the opt-in typed image path and establish its visible effect; no cutscene glitch is confirmed fixed yet, so this row remains open. | `leonida-shader`, `leonida-gpu`, [measurement note](docs/notes/2026-11-27-r32-uint-volume-views.md) | game, GPU |
 | R-1 | Everything out of direct sun is black: the ray-traced bounce light and lamp and sun shadows don't run. The structure-builder programs translate and 59 of 64 trace programs translate, but nothing is lit by them yet. | [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), `leonida-shader`, `leonida-gpu` | game, GPU |
 | R-2 | The first gameplay room is sometimes not drawn after the cutscene hands over to gameplay. | `leonida-gpu` | game, GPU |
 | R-3 | Washed-out frames turn up in about 6 of 21 runs with no switch on. Cause not known. | `leonida-gpu` | game, GPU |
@@ -35,7 +36,7 @@ console does (no hitch when something is seen for the first time, no late or blu
 | R-5 | Real queries, depth bounds, HDR output and scaling are missing. | `leonida-gpu` | game, GPU |
 | R-6 | Render-target metadata planes are not handled. | `leonida-formats`, `leonida-gpu` | game, GPU |
 | R-7 | Shaders that don't translate drop their draws. Count them again on this tree with `leonida translate --list` (the upstream counts in the fork notes are from 2026-11-23) and work down the list. Counted 2026-11-26 in the fork notes: the 195 `GS_VoxelizeGeneric` failures drop no draws (geometry programs are never translated); the 5 `CS_TraceShadowRays_*` need view addresses by heap slot from `leonida-gpu`. | `leonida-shader` | game |
-| R-8 | Mapping pool pages in a row as one view made remaps cheaper but broke texture streaming (black or red faces, garbage in 3 of 3 runs). Find out why before trying it again; see P-4. | `leonida-hle` (`xmem`) | game, GPU |
+| R-8 | Mapping pool pages in a row as one view made remaps cheaper but broke texture streaming (black or red faces, garbage in 3 of 3 runs). Find out why before trying it again; see P-4. [Fragmented-placeholder remap failure repaired](docs/notes/2026-11-28-fragmented-placeholders.md); relation to the earlier grouped-alias artifacts is unproven. | `leonida-hle` (`xmem`) | game, GPU |
 | R-9 | Cutscenes should look like they do on the console. Run the opening cutscene unattended with `scripts/measure-run.ps1`, look at the shots, and add each glitch you see as a new row, one fix per pull request. R-2 (the room after the cutscene) and R-3 (washed-out frames) may turn out to be part of it. | `leonida-gpu`, `leonida-shader` | game, GPU |
 | R-10 | On cards whose waves have 32 lanes (NVIDIA), console wave64 compute programs that read and write LDS inside one per-lane branch keep 64-lane waves and the card refuses them (a likely cause of a white veil over a cutscene). `LEONIDA_WAVE64_GROUP_WIDE=1` takes such branches in every thread where that is exact; try it in a cutscene run and count what still keeps 64 with `LEONIDA_WAVE_WHY=1`. | `leonida-shader` | game, GPU |
 
