@@ -39,6 +39,34 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Translator switches whose values are part of the key ([`build`]). Without them here a run
+/// with `LEONIDA_WAVE_WIDE=0` was served the translations an earlier run of the same executable
+/// had cached with the switch unset.
+const KEYED: &[&str] = &[
+    // the form of a wave64 program
+    "LEONIDA_WAVE_WIDE",
+    "LEONIDA_WAVE_DEEP_SKIPS",
+    "LEONIDA_WAVE_OWN_BITS",
+    "LEONIDA_WAVE_LOCAL",
+    "LEONIDA_F16_NEAREST",
+    "LEONIDA_FILTER_3D",
+    "LEONIDA_HELPER_OWN",
+    "LEONIDA_FIRSTLANE_OWN",
+    "LEONIDA_FIRST_HALF",
+    "LEONIDA_STRICT_JOINS",
+    "LEONIDA_MESH_OUTPUT_STRICT",
+    "LEONIDA_BVH_FENCES",
+    "LEONIDA_BVH_BOUNDS",
+    "LEONIDA_THREAD_TICKET",
+    "LEONIDA_LDS_LOOP_ATOMICS",
+    "LEONIDA_LDS_BOUNDS",
+    // the AMD compiler workarounds (`leonida-shader`'s `emit/amd.rs`)
+    "LEONIDA_ANNOTATE_LOCAL",
+    "LEONIDA_SIZE_HANDLE",
+    "LEONIDA_I64_SPLIT",
+    "LEONIDA_NAN_GUARD",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -60,28 +88,7 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(leonida_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `LEONIDA_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "LEONIDA_WAVE_WIDE",
-            "LEONIDA_WAVE_DEEP_SKIPS",
-            "LEONIDA_WAVE_OWN_BITS",
-            "LEONIDA_WAVE_LOCAL",
-            "LEONIDA_F16_NEAREST",
-            "LEONIDA_FILTER_3D",
-            "LEONIDA_HELPER_OWN",
-            "LEONIDA_FIRSTLANE_OWN",
-            "LEONIDA_FIRST_HALF",
-            "LEONIDA_STRICT_JOINS",
-            "LEONIDA_MESH_OUTPUT_STRICT",
-            "LEONIDA_BVH_FENCES",
-            "LEONIDA_BVH_BOUNDS",
-            "LEONIDA_THREAD_TICKET",
-            "LEONIDA_LDS_LOOP_ATOMICS",
-            "LEONIDA_LDS_BOUNDS",
-        ] {
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -445,6 +452,19 @@ mod tests {
             }
         }
         files
+    }
+
+    /// A translation made with an AMD workaround on is never served to a run with it off.
+    #[test]
+    fn the_amd_workarounds_are_part_of_the_key() {
+        for name in [
+            "LEONIDA_ANNOTATE_LOCAL",
+            "LEONIDA_SIZE_HANDLE",
+            "LEONIDA_I64_SPLIT",
+            "LEONIDA_NAN_GUARD",
+        ] {
+            assert!(KEYED.contains(&name), "{name}");
+        }
     }
 
     #[test]

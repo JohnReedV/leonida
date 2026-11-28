@@ -210,6 +210,16 @@ pub(super) enum Effect {
 pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
+        // `LEONIDA_ANNOTATE_LOCAL`: an `annotateHandle` reused across blocks crashes AMD's
+        // compiler (`amdxc64.dll`, access violation) on compute programs that use a heap handle
+        // in several blocks. As `Lanes` it is still reused within its block and dropped unread,
+        // and each block keeps an annotation of its own.
+        Some(Attr::ReadNone)
+            if name == "annotateHandle"
+                && crate::emit::lower::amd::on(crate::emit::lower::amd::Fix::AnnotateLocal) =>
+        {
+            Effect::Lanes
+        }
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
@@ -1679,6 +1689,39 @@ mod tests {
             [vec![below, below], vec![top, top]]
         );
         m.write();
+    }
+
+    /// `LEONIDA_ANNOTATE_LOCAL` (klbf-lab 556982b, mynzjerko): a block below keeps an
+    /// annotation of its own; without the switch it takes the one above.
+    #[test]
+    fn an_annotated_handle_is_not_reused_across_blocks_with_the_switch() {
+        use crate::emit::lower::amd::{Fix, with_fixes};
+        for local in [true, false] {
+            let fixes: &[Fix] = if local { &[Fix::AnnotateLocal] } else { &[] };
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                then,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let afty = m.func_ty(i32t, vec![i32t, i32t]);
+            let ann = m.function("dx.op.annotateHandle", afty, Some(Attr::ReadNone), false);
+            let first = m.call(b, ann, vec![one, two]);
+            let same_block = m.call(b, ann, vec![one, two]);
+            let unused = m.call(b, ann, vec![two, two]);
+            m.call(b, writes, vec![first, same_block]);
+            let below = m.call(then, ann, vec![one, two]);
+            m.call(then, writes, vec![below, below]);
+            with_fixes(fixes, || m.optimise(DEAD | REUSE | LOADS));
+            // Same block: reused before any write; the unused call dropped.
+            assert_eq!(stores(&m, b)[0], [first, first]);
+            assert!(m.blocks[b].body.iter().all(|&i| V::Inst(i) != unused));
+            let kept = if local { below } else { first };
+            assert_eq!(stores(&m, then)[0], [kept, kept], "local: {local}");
+            m.write();
+        }
     }
 
     #[test]

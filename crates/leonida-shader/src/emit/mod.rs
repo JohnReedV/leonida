@@ -87,6 +87,8 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod dims_tests;
+#[cfg(all(test, windows))]
 mod filter3d_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
@@ -3316,6 +3318,26 @@ mod barycentric_tests {
         let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
         assert!(rw.contains(&0b110), "{rw:?}");
         validate(&shader);
+    }
+
+    /// `LEONIDA_NAN_GUARD` (klbf-lab 038c455): a float colour export is guarded only with the
+    /// switch on, and both translations are valid.
+    #[test]
+    fn a_colour_export_is_guarded_only_with_the_switch() {
+        use super::lower::amd::{Fix, with_fixes};
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            e0,
+            e1,
+            0xBF81_0000,
+        ];
+        let guarded = with_fixes(&[Fix::NanGuard], || pixel(&words, PERSP_CENTER)).unwrap();
+        let plain = with_fixes(&[], || pixel(&words, PERSP_CENTER)).unwrap();
+        assert!(guarded.dxil.len() > plain.dxil.len(), "no guard");
+        validate(&guarded);
+        validate(&plain);
     }
 
     /// Two kinds of barycentrics read directly: one element per mode.
