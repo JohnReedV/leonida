@@ -43,7 +43,14 @@ Driver 621.01 is older than the 621.14 to 621.40 on the other cards reported so 
   message (`crates/leonida-gpu/src/host.rs`) says "a command recorded into it was invalid" for
   every code, so here it points the wrong way. This PC has 16 GB of RAM, and the RTX 3060 Ti
   8 GB with 16 GB in [../fork-notes.md](../fork-notes.md) used 22 GB of private memory in the
-  first room, so running out of memory fits. The tester later gave RAM at 97% for run 3.
+  first room, so running out of memory fits.
+- Asked to watch Task Manager in a later session with other programs closed, axel_cf read the
+  RAM in use at 90 to 95 % most of the time while playing, and 97 % when it crashed. The card's
+  use swung between 60 and 70 % and sometimes 0 %. These are readings by eye, not report figures.
+- Lepsy06 ran a second test with the speed switches off. In their words it also crashed, later
+  in the game: in the police chase after the bank robbery, after falling into the water while
+  escaping. That report was not sent yet, so its exit code and figures are not known. If it is a
+  device removal too, the switches don't cause it on this card.
 - So this card has lost the device on both drivers, 621.01 and 621.40, with `base` and after the
   warm-up. Lepsy06's report gives no reason, and axel_cf's points to memory, not to the constant
   buffer view size that an RTX 5080 run hit (reason invalid call). The two crashes may not share
@@ -57,15 +64,22 @@ Driver 621.01 is older than the 621.14 to 621.40 on the other cards reported so 
 
 ## With the S-6 fix (axel_cf, runs 4 and 5)
 
-Both runs on driver 621.40, with a build that caps constant buffer views at 64 KiB. Only the
-figures below were given: no frame counts, spans or longest frames.
+Both runs on driver 621.40, `base`, warm-up done, with a build that caps constant buffer views
+at 64 KiB. Both reports came through whole:
+
+| Run | Span | Frames | fps | Median frame | Longest frame |
+|---|---|---|---|---|---|
+| 4 | last minute before closing | 12 in 65.0 s | 0.2 | 2,410 ms | 20,652 ms |
+| 4 | whole run, menus and loading included | 1,995 in 220.7 s | 9.0 | 33 ms | 20,652 ms |
+| 5 | last minute before closing | 130 in 64.6 s | 2.0 | 311 ms | 2,912 ms |
+| 5 | whole run, menus and loading included | 5,754 in 1,014.6 s | 5.7 | 34 ms | 12,647 ms |
 
 - Run 4 ended with an access violation (`0xC0000005`) in the opening cutscene. The tester saw a
   white flash. Its crashes.log shows a write to address 0 in the title image, on a title thread,
   with no Leonida frames on the stack. That fits an allocation that failed and a null pointer the
   title went on to use (a guess: the log doesn't say which allocation).
 - Run 5 lost the device (`0x887A0005`) in the flashback, the same place as run 3 before the fix,
-  with a median frame of 311 ms (run 3: 282 ms; the span of the 311 ms was not given). Its last
+  with a last-minute median of 311 ms (run 3: 282 ms, one run each). Its last
   error is the same as run 3's: a host command list that did not close, with `0x8007000E`, and
   the localized system text says there is not enough memory.
 - The page file is system managed, and the PC has 16 GB of RAM.
