@@ -16,6 +16,25 @@ speed switches on), shader warm-up done; the scene was not given.
 - 66 ms is the shortest last-minute median reported so far, but with no scene given it may not
   be world frames (the menus sit at 33 ms). A rerun in the first gameplay area would tell.
 
+A second run from the same tester, 2026-11-28: same laptop and driver, shader warm-up done, the
+speed switches off (the script's "no"), walking in the prison cell at the start of the prologue
+(given in chat; the report's fields say only "Y"). The tester reports the build as the same as
+before; it says unknown (no git).
+
+| Span | Frames | fps | Median frame | Longest frame |
+|---|---|---|---|---|
+| last minute before closing | 82 in 63.5 s | 1.3 | 588 ms | 3,136 ms |
+| whole run, menus and loading included | 2,327 in 278.2 s | 8.4 | 33 ms | 5,763 ms |
+
+- No crash report (exit code 0).
+- 588 ms with the switches off against 66 ms with them on, but the first run's scene is not
+  known, so the two can't be put side by side. If the first run was in the same cell, the
+  switches would be worth about nine times the frame rate here; that is a guess until a run
+  with them on in the cell.
+- With the switches off the script sets `LEONIDA_GRAPHICS_OFF=1`, which leaves out every
+  profile, `profiles = ["nvidia-8gb"]` in `leonida.toml` included. So a second run with the
+  switches off and that line added would be the same settings as this one.
+
 RTX 4070 Laptop GPU 8 GB (7,948 MB), Core i7-13700H, driver 621.24, tester rushbcykab. Crash
 report, "just launch the game"; profiles and build not given. Asked afterwards, the tester said
 the shader warm-up was done "for both" of their runs:
