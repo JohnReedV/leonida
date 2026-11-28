@@ -4700,6 +4700,8 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // The view shows no more than this, so no more is copied.
+                        let size = size.min(crate::descriptor::host::CONSTANT_MOST);
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;

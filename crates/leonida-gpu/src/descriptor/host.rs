@@ -4909,13 +4909,17 @@ fn twin_uav(
     Some(desc)
 }
 
+/// The largest host constant buffer view: the 64 KiB a shader can index. The
+/// console's views reach 4 MiB, and a larger host one is an invalid call that
+/// removes the device (an RTX 5080 lost it on a view of 2,365,184 bytes, S-6).
+/// shortcut: a console program that reads further gets zeros.
+pub(crate) const CONSTANT_MOST: u32 = 64 << 10;
+
 /// The bytes of the host's constant buffer view for a title's of `size`:
-/// whole 256s, and at most the 64 KiB a shader can index. The host removes
-/// the device for a larger view, and the title's heap holds such sizes in
-/// slots it does not use.
+/// whole 256s, and at most [`CONSTANT_MOST`]. The title's heap holds larger
+/// sizes in slots it does not use.
 fn constant_bytes(size: u32) -> u32 {
-    const LARGEST: u32 = 64 << 10;
-    size.min(LARGEST).next_multiple_of(256)
+    size.min(CONSTANT_MOST).next_multiple_of(256)
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
