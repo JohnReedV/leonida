@@ -52,3 +52,22 @@ GPU-wait guard before input-responsive gameplay. A serialized-list diagnostic
 also stopped there. This remains unresolved; neither gameplay success nor a
 frame-rate gain is claimed. The comparison includes the bounded code-table fix
 from #137 on both sides; that fix has now merged into main.
+
+## Conditional loop-budget candidate
+
+A second authored regression distinguishes exhausting a loop from taking the
+program's forward branch. Previously a one-back-edge conditional forced that
+forward branch at the limit, allowing an outer loop to start the same inner
+budget again. `LEONIDA_LOOP_ABORT=1` instead guards only the selected back edge
+and terminates that invocation at its existing limit (discarding a pixel).
+Untaken back edges and finite loops preserve their ordinary results. This new
+behavior is off by default and separately keyed in the shader cache; it is not
+a lower loop limit or a title-shader exclusion.
+
+The shader suite passes 239 tests, with 2 existing ignores. A private build with
+the abort behavior enabled converts all 1,053 compute inputs; all 589 outputs
+changed from the baseline pass DXIL and Vulkan 1.3 SPIR-V validation. A warmed
+cache contains 25,760 translated inputs and 225 unsupported inputs, unchanged
+from the earlier candidates. Its gameplay run is in progress. The native Linux
+GPU-crate test build stops on existing references to Windows-only modules in
+`list.rs` and `resource.rs`; the cache regression requires the Windows job.

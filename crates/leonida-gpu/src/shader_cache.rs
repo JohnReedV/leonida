@@ -50,6 +50,7 @@ const KEYED: &[&str] = &[
     "LEONIDA_WAVE_LOCAL",
     "LEONIDA_UINT_IMAGES",
     "LEONIDA_CODE_TABLE_CHUNKS",
+    "LEONIDA_LOOP_ABORT",
     "LEONIDA_F16_NEAREST",
     "LEONIDA_FILTER_3D",
     "LEONIDA_HELPER_OWN",
@@ -541,6 +542,23 @@ mod tests {
             let mut bytes = b"same translator source and host".to_vec();
             append_switches(&mut bytes, |name| {
                 if name == "LEONIDA_CODE_TABLE_CHUNKS" {
+                    setting.map(Into::into)
+                } else {
+                    None
+                }
+            });
+            blake3::hash(&bytes)
+        };
+        assert_ne!(fingerprint(None), fingerprint(Some("1")));
+        assert_ne!(fingerprint(Some("0")), fingerprint(Some("1")));
+    }
+
+    #[test]
+    fn conditional_loop_abort_is_part_of_the_translation_key() {
+        let fingerprint = |setting: Option<&str>| {
+            let mut bytes = b"same translator source and host".to_vec();
+            append_switches(&mut bytes, |name| {
+                if name == "LEONIDA_LOOP_ABORT" {
                     setting.map(Into::into)
                 } else {
                     None
