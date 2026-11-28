@@ -447,7 +447,9 @@ pub(crate) fn release_held(all: bool) {
 /// thread of the title's that blocks on a fence and so cannot present.
 #[cfg(windows)]
 pub(crate) fn release_forced() {
-    if !behind::on() {
+    if behind::on() {
+        behind::force();
+    } else {
         release_held(forces());
     }
 }
