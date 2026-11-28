@@ -26,4 +26,31 @@ done before testing, frame log on. Boat mission.
   were not given.
 - The last line of the script's block came through cut off, so the draw count and the end of
   the run's figures are missing.
-- One run, `base` only, so nothing here says what any switch does on this card.
+- One report, `base` only. The section below has the tester's readings with profiles, by eye.
+
+## With `nvidia-swap` and DLSS frame generation, by eye
+
+A later message from the same tester, in their words. No report came with it, so these are
+readings from the screen, not the script's figures. In it they give the CPU as a Core Ultra 7
+267K; the script's block said 265K, which is kept above.
+
+- A build they made themselves (build and commit not given), with the opt-in profiles
+  `nvidia-swap`, `nvidia-code-tables`, `dlss` and `dlss-framegen`: about 3 to 12 fps in the
+  first cutscene, 12 to 15 fps in the second and 10 to 12 fps in play. Artifacts on the boat
+  and on the rear door of a truck.
+- The launcher before its update 729 stayed at 3 to 4 fps. After it, 12 to 16 fps in
+  cutscenes and the artifacts were gone, but characters and scenes loaded their detail late.
+- A screenshot of the launcher's settings, probably theirs (a guess: it came without a name),
+  described and not added. DLSS upscaling at performance with preset 13, DLSS frame generation
+  on, the four profiles above in `LEONIDA_PROFILE`, and `LEONIDA_LEVELS_ON_DEMAND=1`,
+  `LEONIDA_AMBIENT=1`, `LEONIDA_AMBIENT_SPECULAR=1` and `LEONIDA_EARLY_DEPTH=1` set on their
+  own. `nvidia-swap` sets levels on demand to 0; an explicit value beats a profile, so this
+  run had it on. A guess: that is where the late detail comes from, since levels on demand
+  loads texture levels when they are first drawn.
+- Whether the fps they read counts the generated frames is not known. With 2x frame
+  generation the frames drawn would be about half of what is shown.
+- This is the first word of DLSS frame generation on an RTX 40 card; the `dlss-framegen`
+  profile has it as not run yet. Readings by eye, so no profile changes.
+
+Not measured: a launcher pair with and without these profiles in the same scene, with the
+script's report for each, and the build numbers.
