@@ -443,7 +443,7 @@ struct Lower<'a> {
     section_out: HashSet<Value>,
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
-    code_table: Option<(V, u32, u32)>,
+    code_table: Option<super::code_table::CodeTable>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -2209,58 +2209,45 @@ impl<'a> Lower<'a> {
     // shortcut: an index outside the table reads its last dword (the
     // console would read whatever memory follows the code).
     fn code_dword(&mut self, byte: V) -> Result<V, Why> {
-        let (g, base, len) = match self.code_table {
-            Some(t) => t,
-            None => {
-                let first = self
-                    .x
-                    .res
-                    .scalar
-                    .iter()
-                    .map(|s| s.1)
-                    .chain(self.x.res.descriptors.iter().flat_map(|d| {
-                        d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
-                            _ => None,
-                        })
-                    }))
-                    .filter(|a| a.param == CODE)
-                    .map(|a| a.offset & !3)
-                    .min()
-                    .ok_or("a code table")?;
-                let code = &self.x.native.code;
-                let words: Vec<u32> = code
-                    .get(first as usize..)
-                    .ok_or("a code table past the code")?
-                    .chunks(4)
-                    .map(|c| {
-                        let mut w = [0u8; 4];
-                        w[..c.len()].copy_from_slice(c);
-                        u32::from_le_bytes(w)
+        if self.code_table.is_none() {
+            let first = self
+                .x
+                .res
+                .scalar
+                .iter()
+                .map(|s| s.1)
+                .chain(self.x.res.descriptors.iter().flat_map(|d| {
+                    d.source.leaves().into_iter().filter_map(|l| match l {
+                        Source::Built { address, .. } => Some(*address),
+                        _ => None,
                     })
-                    .collect();
-                if words.is_empty() {
-                    return Err("a code table past the code");
-                }
-                let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
-                let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
-                let init = self.s.m.aggregate(arr, &elems);
-                let g = self.s.m.constant_global("code", init);
-                let t = (g, first, words.len() as u32);
-                self.code_table = Some(t);
-                t
+                }))
+                .filter(|a| a.param == CODE)
+                .map(|a| a.offset & !3)
+                .min()
+                .ok_or("a code table")?;
+            let code = &self.x.native.code;
+            let words: Vec<u32> = code
+                .get(first as usize..)
+                .ok_or("a code table past the code")?
+                .chunks(4)
+                .map(|c| {
+                    let mut w = [0u8; 4];
+                    w[..c.len()].copy_from_slice(c);
+                    u32::from_le_bytes(w)
+                })
+                .collect();
+            if words.is_empty() {
+                return Err("a code table past the code");
             }
-        };
-        let c = self.cur;
-        let k = self.s.m.i32(base);
-        let rel = self.s.m.bin(c, Bin::Sub, byte, k);
-        let two = self.s.m.i32(2);
-        let index = self.s.m.bin(c, Bin::LShr, rel, two);
-        let last = self.s.m.i32(len - 1);
-        let over = self.s.m.cmp(c, pred::IUGT, index, last);
-        let index = self.s.m.select(c, over, last, index);
-        let at = self.s.m.element(c, g, index);
-        Ok(self.s.m.load(c, at))
+            self.code_table = Some(super::code_table::CodeTable::new(
+                &mut self.s.m,
+                first,
+                &words,
+                super::code_table::enabled(),
+            ));
+        }
+        Ok(self.code_table.as_ref().unwrap().read(&mut self.s.m, self.cur, byte))
     }
 
     /// A global memory load (`global_load_*`): from the program's constant

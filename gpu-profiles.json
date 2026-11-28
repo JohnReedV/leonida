@@ -43,7 +43,7 @@
       "name": "nvidia-code-tables",
       "opt_in": true,
       "match": { "vendor": "nvidia" },
-      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2.0, 2026-11-26: six refused compute pipelines went from 0/6 to 6/6 created in a compile-only comparison. No frame-rate improvement is claimed. See docs/fork-notes.md, large code-literal tables on NVIDIA.",
+      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2.0, 2026-11-26: six refused compute pipelines went from 0/6 to 6/6 created in a compile-only comparison. Restored after the renderer replacement and rechecked on the same card/driver with Proton 11.0 and a locally patched vkd3d-proton on 2026-11-28: again 0/6 to 6/6. Series X, 3840x2160 swap chain, first gameplay room: character and room surfaces became visible, movement and camera control verified; dark/missing surfaces and pipeline stalls remain. No frame-rate improvement is claimed. See docs/notes/2026-11-28-proton-code-tables.md for the configuration and limits, and docs/fork-notes.md for the earlier compile-only comparison.",
       "env": { "LEONIDA_CODE_TABLE_CHUNKS": "1" }
     },
     {
