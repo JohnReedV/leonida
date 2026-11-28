@@ -25,10 +25,11 @@
 //! shortcut: an estimate from what is on screen in place of the light the
 //! console's rays bring; it goes once the structure builder runs on every card.
 //!
-//! `LEONIDA_AMBIENT`:
-//! - unset or `0`/`off`: the title's own output.
-//! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! `LEONIDA_AMBIENT=1` turns it on, with the full estimate. Anything else is
+//! off and leaves the title's own output. Read only when it is `1`:
+//! - `LEONIDA_AMBIENT_SHARE=<n>`: that share of the estimate (unset: 1).
+//! - `LEONIDA_AMBIENT_CONSTANT=<n>`: the constant mode instead, as beloooo's
+//!   fork has it; it wins over the share.
 //!
 //! `LEONIDA_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
@@ -159,23 +160,37 @@ enum Set {
     Constant(f32),
 }
 
-fn parse(set: &str) -> Set {
-    let set = set.trim();
-    let number = |t: &str| {
+/// The switch turns it on only when it is `1`, as the other switches do; the share and the
+/// constant (which wins over the share) are read only then. `var` looks a variable up.
+fn parse(var: impl Fn(&str) -> Option<String>) -> Set {
+    if var("LEONIDA_AMBIENT").as_deref() != Some("1") {
+        return Set::Off;
+    }
+    let number = |t: String| {
         t.trim()
             .parse::<f32>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
     };
-    match set.strip_prefix("constant:") {
-        Some(level) => number(level).map_or(Set::Off, Set::Constant),
-        None => number(set).map_or(Set::Off, Set::Estimate),
+    match (var("LEONIDA_AMBIENT_CONSTANT"), var("LEONIDA_AMBIENT_SHARE")) {
+        (Some(level), _) => number(level).map_or(Set::Off, Set::Constant),
+        (None, Some(share)) => number(share).map_or(Set::Off, Set::Estimate),
+        (None, None) => Set::Estimate(1.0),
     }
 }
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("LEONIDA_AMBIENT").unwrap_or_default()))
+    *SET.get_or_init(|| {
+        let set = parse(|name| std::env::var(name).ok());
+        if set == Set::Off && std::env::var("LEONIDA_AMBIENT").as_deref() == Ok("1") {
+            tracing::warn!(
+                "LEONIDA_AMBIENT is on but LEONIDA_AMBIENT_SHARE or LEONIDA_AMBIENT_CONSTANT is \
+                 not a positive number, so the stand-in stays off"
+            );
+        }
+        set
+    })
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -571,12 +586,36 @@ mod tests {
 
     #[test]
     fn settings() {
-        assert_eq!(parse(""), Set::Off);
-        assert_eq!(parse("off"), Set::Off);
-        assert_eq!(parse("0"), Set::Off);
-        assert_eq!(parse("0.8"), Set::Estimate(0.8));
-        assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
-        assert_eq!(parse("constant:nan"), Set::Off);
+        let with = |on: Option<&str>, share: Option<&str>, constant: Option<&str>| {
+            parse(|name| {
+                match name {
+                    "LEONIDA_AMBIENT" => on,
+                    "LEONIDA_AMBIENT_SHARE" => share,
+                    "LEONIDA_AMBIENT_CONSTANT" => constant,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert_eq!(with(None, None, None), Set::Off);
+        // Only "1" turns it on, as with the other switches.
+        for not_one in ["", "0", "off", "true", "yes", "0.5", "2", " 1", "constant:0.3"] {
+            assert_eq!(with(Some(not_one), None, None), Set::Off, "{not_one:?}");
+        }
+        assert_eq!(with(Some("1"), None, None), Set::Estimate(1.0));
+        assert_eq!(with(Some("1"), Some("0.8"), None), Set::Estimate(0.8));
+        assert_eq!(with(Some("1"), None, Some("0.3")), Set::Constant(0.3));
+        assert_eq!(with(Some("1"), Some("0.8"), Some("0.3")), Set::Constant(0.3));
+        // A share or level that is not a positive number leaves it off.
+        assert_eq!(with(Some("1"), Some("0"), None), Set::Off);
+        assert_eq!(with(Some("1"), None, Some("nan")), Set::Off);
+        assert_eq!(with(None, Some("0.8"), Some("0.3")), Set::Off);
+        // Without the switch the share and the constant are not even read.
+        let off = |name: &str| match name {
+            "LEONIDA_AMBIENT" => Some("0".to_owned()),
+            _ => panic!("{name} read with the switch off"),
+        };
+        assert_eq!(parse(off), Set::Off);
     }
 
     #[test]

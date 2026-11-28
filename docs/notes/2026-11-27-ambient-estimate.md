@@ -12,7 +12,7 @@ where it goes, the shade in creases and the constant are beloooo's (Belobug/VIct
 With the ray-tracing structure builder off (the default; `LEONIDA_BVH_BUILDER=1` asks for it) the
 title's rays find nothing. Its program that resolves the diffuse light of its screen probes then
 leaves the sky's light outdoors, nothing indoors (walls stay black where no lamp or sun reaches) and,
-in blocks of tiles, whatever the probes' memory held. With `LEONIDA_AMBIENT` set
+in blocks of tiles, whatever the probes' memory held. With `LEONIDA_AMBIENT=1`
 (`crates/leonida-gpu/src/ambient.rs`):
 
 - after the title's program that keeps the light visible surfaces send out (for its own screen
@@ -22,11 +22,16 @@ in blocks of tiles, whatever the probes' memory held. With `LEONIDA_AMBIENT` set
   pixel takes it between the points around it by depth, with its normal and a shade in creases, and
   the resolve's output is raised to it. What the program left counts up to four times the estimate.
 
-| value | does |
-|---|---|
-| unset, `0`, `off` | the title's own output, as before |
-| `<share>` | that share of the estimate (`1`: all of it) |
-| `constant:<level>` | the same light everywhere, as beloooo's fork has it |
+- `LEONIDA_AMBIENT=1` turns it on, with the full estimate. Anything else is off and leaves the
+  title's own output.
+- `LEONIDA_AMBIENT_SHARE=<n>`: that share of the estimate instead (unset: `1`).
+- `LEONIDA_AMBIENT_CONSTANT=<n>`: the constant mode, the same light everywhere, as beloooo's fork
+  has it. It wins over the share.
+
+The share and the constant are read only when the switch is `1`. Upstream's `VICTORY_AMBIENT` took
+the share or `constant:<level>` as its value; here the switch is `1` or off, as the other switches
+are, so a stray `true` or `0.5` in a profile does not turn it on. No profile in `gpu-profiles.json`
+sets any of them.
 
 `LEONIDA_AMBIENT_SHADE=<strength>,<metres>` sets the creases (`1,0.6`). The stand-in is off while the
 builder runs.
