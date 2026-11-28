@@ -1,4 +1,4 @@
-# Exact integer values in owned volume views
+# R-11: preserve integer bits in owned R32_UINT volume views
 
 The ordinary image path declares float resources even when the native view is an integer
 texture. An original, asset-free program reproduced a lost high bit on an RTX 5090: a
