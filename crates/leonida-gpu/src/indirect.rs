@@ -23,8 +23,9 @@
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
-//! tail slots. Each list has a budget (2^27 vertex instances or threads,
-//! groups counted as 64 threads, mesh groups as 128): active records past it
+//! tail slots. Each list has a budget (2^27 vertex instances or threads, 2^30
+//! with `LEONIDA_INDIRECT_BUDGET_WIDE=1` ([`budget_shift`]), groups counted
+//! as 64 threads, mesh groups as 128): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
@@ -60,9 +61,12 @@ ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
 RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
+// records run empty. 2^27, or what `make_from` defines (`budget_shift`).
 RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
@@ -302,10 +306,51 @@ fn rest() -> u32 {
     u32::from(std::env::var("LEONIDA_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// The budget's power of two in the clamps' source when nothing defines it.
+const BUDGET_SHIFT: u32 = 27;
+
+/// Each host list's budget as a power of two: 2^27, or 2^30 with
+/// `LEONIDA_INDIRECT_BUDGET_WIDE=1` (off by default; read once, only `1` turns
+/// it on). Trees and plants flickered (PastiiJay/klbf-lab 0873f226, rewritten
+/// there from trustno1-coder/VIctory-NVIDIA 96fc904 by exotiquee): the title
+/// draws its vegetation with thousands of instanced indirect records a list,
+/// and at 2^27 the clamps ran valid records empty in normal play. Which ones
+/// changed from frame to frame, as the groups of a clamp race for the budget,
+/// so clumps of foliage blinked in and out. 2^30 is still a hang guard: by
+/// klbf-lab's account a list that spends all of it on garbage is a few tenths
+/// of a second of card time, under the 2 s after which Windows removes the
+/// device. That figure was not measured here.
+pub(crate) fn budget_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        budget_shift_for(std::env::var_os("LEONIDA_INDIRECT_BUDGET_WIDE").as_deref())
+    })
+}
+
+fn budget_shift_for(switch: Option<&std::ffi::OsStr>) -> u32 {
+    if switch.is_some_and(|v| v == "1") {
+        30
+    } else {
+        BUDGET_SHIFT
+    }
+}
+
+/// What `make_from` puts before a clamp's source. The budget is defined only
+/// when it is not the source's own, so with the switch off the clamps compile
+/// from the same text as before it.
+fn defines(widest: u32, rest: u32, shift: u32) -> String {
+    let budget = if shift == BUDGET_SHIFT {
+        String::new()
+    } else {
+        format!("#define BUDGET_SHIFT {shift}\n")
+    };
+    format!("#define WIDEST {widest}u\n#define REST {rest}\n{budget}")
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("{}{source}", defines(widest(amd(device)), rest(), budget_shift()));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -644,6 +689,100 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    /// (`LEONIDA_INDIRECT_BUDGET_WIDE`) 2^27 unless the switch is 1, and only
+    /// the wide budget adds a define: with the switch off the clamps compile
+    /// from the text they did before.
+    #[test]
+    fn the_wide_budget_follows_the_switch() {
+        use std::ffi::OsStr;
+        for off in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
+            assert_eq!(budget_shift_for(off.map(OsStr::new)), BUDGET_SHIFT, "{off:?}");
+        }
+        assert_eq!(budget_shift_for(Some(OsStr::new("1"))), 30);
+        assert_eq!(defines(65_535, 0, BUDGET_SHIFT), "#define WIDEST 65535u\n#define REST 0\n");
+        assert_eq!(
+            defines(1 << 20, 1, 30),
+            "#define WIDEST 1048576u\n#define REST 1\n#define BUDGET_SHIFT 30\n"
+        );
+        let default =
+            format!("#ifndef BUDGET_SHIFT\n#define BUDGET_SHIFT {BUDGET_SHIFT}\n#endif\n");
+        for source in [SOURCE, batch::SOURCE] {
+            assert!(source.contains(&default));
+            assert!(source.contains("static const uint BUDGET = 1u << BUDGET_SHIFT;"));
+        }
+        // A charge is added only where it fits, so the word never holds more
+        // than the budget; even past it the largest charge (a batched job's)
+        // would not wrap 32 bits.
+        assert!((1u64 << 30) + u64::from(batch::TIMES) * (1 << 26) < 1 << 32);
+    }
+
+    /// Both clamps compiled with the wide budget run a draw of 2^22 vertices
+    /// that comes after 2^27 were spent; with the budget of 2^27 it runs
+    /// empty, and charges nothing.
+    #[test]
+    fn warp_the_wide_budget_runs_records_past_2_27() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const SPENT: u32 = 1 << 27;
+        const RECORD: [u32; 4] = [1 << 22, 1, 5, 6];
+        for (shift, runs) in [(BUDGET_SHIFT, false), (30, true)] {
+            let defined = |source: &str| format!("#define BUDGET_SHIFT {shift}\n{source}");
+            let one = make_from(&warp.device, &defined(SOURCE)).expect("the clamp must compile");
+            let pass = make_from(&warp.device, &defined(batch::SOURCE))
+                .expect("the batched clamp must compile");
+            for batched in [false, true] {
+                let (src, src_ptr, src_gpu) = warp.shared_buffer(256);
+                let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+                let (back, back_ptr, _) = warp.shared_buffer(256);
+                let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+                let dst = warp.default_uav(256);
+                let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                // SAFETY: mapped buffers of these sizes, which the list has not read yet.
+                unsafe {
+                    for (w, word) in RECORD.into_iter().enumerate() {
+                        src_ptr.cast::<u32>().add(w).write_volatile(word);
+                    }
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    budget_ptr.cast::<u32>().write_volatile(SPENT);
+                }
+                if batched {
+                    batch::record(&pass, &warp.list, to, budget_gpu, [src_gpu; 4], table_gpu);
+                    // SAFETY: the mapped table; the list has not run.
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                    assert_eq!(table.place(1, 0, 0), Some(0));
+                } else {
+                    let (list, src, spec) = (&warp.list, (&src, 0), (0, 16, 1));
+                    assert!(record_clamp_as(&one, list, to, budget_gpu, src, None, spec, false));
+                }
+                // SAFETY: an open list; the record is readable as arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &dst,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, 16);
+                }
+                warp.submit_and_wait();
+                // SAFETY: the list has run; mapped words.
+                let (spent, out): (u32, Vec<u32>) = unsafe {
+                    (
+                        budget_ptr.cast::<u32>().read_volatile(),
+                        (0..4).map(|w| back_ptr.cast::<u32>().add(w).read_volatile()).collect(),
+                    )
+                };
+                let (want, charged) = if runs {
+                    (RECORD, RECORD[0])
+                } else {
+                    ([0, 0, 5, 6], 0)
+                };
+                assert_eq!(out, want, "2^{shift}, batched: {batched}");
+                assert_eq!(spent, SPENT + charged, "2^{shift}, batched: {batched}");
+            }
+        }
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"
