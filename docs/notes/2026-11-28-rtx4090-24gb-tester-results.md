@@ -3,12 +3,12 @@
 One tester's report (4words) from the report form, as they gave it: the baseline half of a pair
 (`pair=1`, `kind=baseline`, no setting changed). Nothing here quotes game data.
 
-RTX 4090 24 GB (24,138 MB), 64 GB RAM, driver 621.01, Windows 11 Pro 26H2 build 26300, screen
-5120x1440 at 240 Hz (the render size is not in the report). The form's CPU field says Core
-i9-11900KF, but the block the script writes says 13th Gen Core i9-13900KF; the script's line is
-probably right (a guess). Release build 623, version 0.1.0, commit `36aa56b` on `main`
-(2026-11-28), so it has the constant buffer view fix ([S-6 note](2026-11-27-cbv-64k-limit.md)).
-`base` applied, shader warm-up done before testing, frame log on.
+RTX 4090 24 GB (24,138 MB), Core i9-13900KF (the form said i9-11900KF; the tester confirmed the
+13900KF), 64 GB RAM, driver 621.01, Windows 11 Pro 26H2 build 26300, screen 5120x1440 at
+240 Hz (the render size is not in the report). Release build 623, version 0.1.0, commit
+`36aa56b` on `main` (2026-11-28), so it has the constant buffer view fix
+([S-6 note](2026-11-27-cbv-64k-limit.md)). `base` applied, shader warm-up done before testing,
+frame log on.
 
 Where: still in the opening cinematic, just after the player character leaves the house.
 
@@ -26,6 +26,8 @@ Where: still in the opening cinematic, just after the player character leaves th
   differ, so these are rough. A card this much faster than a 3080 not giving a shorter frame
   reads as the frame waiting on something other than the card (a guess).
 - The driver, 621.01, is the oldest one reported, as on both RTX 3060s.
-- The last line of the script's block came through cut off, so any figure after the 60 fps
-  figure (`fps60:4.1`, its meaning not given) is missing.
+- The rest of the script's line, resent by the tester: 4.1 fps and a 114 ms median over what
+  the names suggest is the last 60 s (`fps60`, `med60`; a guess from the names), 1,293 draws over
+  the whole run as in the window, 228 s played in a 370 s run, closed normally with exit code 0,
+  no device removed, no crash.
 - The second half of the pair, with a setting changed, has not come in yet.

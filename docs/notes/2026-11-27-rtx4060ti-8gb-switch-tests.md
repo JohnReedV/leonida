@@ -102,8 +102,8 @@ as a new game and played through the prison into the robbery, hand-played.
   carried it too, followed by `0x887A0001` (invalid call). So this may be the same cause, the
   view size ([its note](2026-11-27-cbv-64k-limit.md)); a guess until a run with that fix. The
   two RTX 3060 removals in [their note](2026-11-27-rtx3060-12gb-tester-results.md) don't
-  show this cause: one gave no reason, the other points to memory. None of the eight earlier runs on
-  this card, without the warm-up, lost the device.
+  show this cause: one gave no reason, the other points to memory. None of the eight earlier runs
+  on this card, without the warm-up, lost the device.
 - The robbery was still corrupted after the warm-up: the tester saw constant black-and-white
   flashing and about 1 to 4 fps. So the warm-up fixes neither the boat's water nor the
   robbery's picture.
@@ -115,5 +115,29 @@ as a new game and played through the prison into the robbery, hand-played.
   bright edges with red and blue fringes on the walls. The same kind of picture as the earlier
   robbery shot, with far more draws.
 
+## With the constant buffer view fix
+
+One run on a fresh download of `main` with the fix ([S-6 note](2026-11-27-cbv-64k-limit.md)),
+same driver (621.40), `base`, after the warm-up, hand-played. Build unknown (no git), in the
+tester's words the new one.
+
+| Span | Frames | fps | Median frame | Longest frame |
+|---|---|---|---|---|
+| last minute before closing | 325 in 61.2 s | 5.3 | 34 ms | 4,580 ms |
+| whole run, menus and loading included | 3,419 in 245.5 s | 13.9 | 33 ms | 4,580 ms |
+
+- It still lost the device: a crash report and exit code -2005270523 (`0x887A0005`), during the
+  boat mission's cutscene, before the player character could move. This time the tester gives
+  the reason as `0x887A0006`, `DXGI_ERROR_DEVICE_HUNG`: the card took too long on its work and
+  Windows reset it. The RTX 5080's removal before the fix was an invalid call, not a hang, so
+  on this card the fix did not stop the removal, and this one has another cause.
+- The last-minute median of 34 ms is cutscene frames near 30 fps; the 5.3 fps average says a
+  few long frames (up to 4,580 ms) took most of that minute. A hang that long on the card, just
+  before a removal, fits a single piece of work that never finishes (a guess).
+- The tester saw no missing textures or sound problems before the crash.
+- The robbery crash in the section above was in another scene, so this run doesn't say whether
+  the fix stopped that one.
+- The tester sent a screenshot from this run; it is not described here.
+
 Not measured: any run with all eight on in the prison, on the same day as runs 1 to 7; the
-removal reason on the constant buffer view fix.
+robbery and its escape on the build with the fix.
