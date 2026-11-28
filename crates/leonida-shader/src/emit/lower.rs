@@ -11525,6 +11525,20 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                if back(self, taken) && back(self, not_taken) {
+                    // Neither destination is a loop exit. Count the selected edge in
+                    // its own block; changing `cond` would enter the other loop when
+                    // this one expires and leave its counter without an incoming value.
+                    let t = self.guarded_back_edge(b, taken);
+                    let f = if taken == not_taken {
+                        t
+                    } else {
+                        self.guarded_back_edge(b, not_taken)
+                    };
+                    self.tail[b] = Some(self.cur);
+                    self.s.m.terminate(self.cur, Term::CondBr(cond, t, f));
+                    return Ok(());
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
@@ -11571,6 +11585,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Count the selected back edge and use its guard as the predecessor for
+    /// both the iteration counter and the original register/mask phis.
+    fn guarded_back_edge(&mut self, from: usize, to: usize) -> usize {
+        let parent = self.cur;
+        let guard = self.s.m.new_block();
+        self.cur = guard;
+        let ok = self.count_iteration(to, pred::IULT);
+        let abort = self.abort_block();
+        self.s.m.terminate(
+            guard,
+            Term::CondBr(ok, self.block[to].expect("reachable"), abort),
+        );
+        self.edges.insert((from, to), guard);
+        self.cur = parent;
+        guard
+    }
+
     /// A forward edge into loop header `to` (from DXIL block `via`) starts
     /// its count at 0.
     fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
@@ -11580,8 +11611,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A back edge to header `to` (a back edge keeps its block, no
-    /// critical-edge block): the count goes up; the result compares it with
+    /// A back edge to header `to`, from the current block: the count goes up;
+    /// the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
@@ -11816,3 +11847,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod control_tests;
