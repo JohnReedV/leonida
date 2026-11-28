@@ -1087,6 +1087,22 @@ mod tests {
         }";
     const PS: &str = "float4 main() : SV_Target { return 1; }";
 
+    /// Whether the host device is on a software adapter: WARP, or the Basic
+    /// Render Driver of a PC (or CI runner) without a graphics card.
+    fn software(host: &crate::host::Host) -> bool {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory4,
+        };
+        // SAFETY: plain DXGI queries about a live device's adapter.
+        unsafe {
+            let luid = host.device.GetAdapterLuid();
+            CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .and_then(|adapter| adapter.GetDesc1())
+                .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+        }
+    }
+
     /// The PC `dxc.exe` (`LEONIDA_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
         let dxc = match std::env::var_os("LEONIDA_PC_DXC") {
@@ -1225,6 +1241,10 @@ mod tests {
         };
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
+            return;
+        }
+        if software(host) {
+            eprintln!("software adapter: it reports depth bounds support but draws outside them; skipped");
             return;
         }
         let Some(dxc) = dxc() else {
