@@ -28,6 +28,7 @@ console does (no hitch when something is seen for the first time, no late or blu
 
 | ID | Task | Where | Needs |
 |----|------|-------|-------|
+| R-11 | Preserve integer bits in explicit R32_UINT volume views used during cutscenes. Validate the opt-in typed image path and establish its visible effect; no cutscene glitch is confirmed fixed yet, so this row remains open. | `leonida-shader`, `leonida-gpu`, [measurement note](docs/notes/2026-11-27-r32-uint-volume-views.md) | game, GPU |
 | R-1 | Everything out of direct sun is black: the ray-traced bounce light and lamp and sun shadows don't run. The structure-builder programs translate and 59 of 64 trace programs translate, but nothing is lit by them yet. | [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md), `leonida-shader`, `leonida-gpu` | game, GPU |
 | R-2 | The first gameplay room is sometimes not drawn after the cutscene hands over to gameplay. | `leonida-gpu` | game, GPU |
 | R-3 | Washed-out frames turn up in about 6 of 21 runs with no switch on. Cause not known. | `leonida-gpu` | game, GPU |
