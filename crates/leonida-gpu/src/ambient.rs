@@ -22,6 +22,9 @@
 //! mean of the last seconds, so that turning into a dark corner is not black
 //! at once). No occlusion but the creases'.
 //!
+//! shortcut: an estimate from what is on screen in place of the light the
+//! console's rays bring; it goes once the structure builder runs on every card.
+//!
 //! `LEONIDA_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).

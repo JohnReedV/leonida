@@ -49,10 +49,12 @@ not what is expected, it logs that once and records nothing.
 
 ## Not ported
 
-Upstream's later work on the same module, each a pull request of its own:
-`VICTORY_AMBIENT_AIR` (6c105a5), `VICTORY_AMBIENT_ONCE` (8cf0a75) and the stand-in for reflections,
-`VICTORY_AMBIENT_SPECULAR` (2db59d4, 9f6fb77). There is no profile for it in `gpu-profiles.json`:
-the stand-in does nothing without the programs named, and those stay in the user's own file.
+Upstream's later work on the same module, each a pull request of its own under UP-5:
+`VICTORY_AMBIENT_AIR` (6c105a5), `VICTORY_AMBIENT_ONCE` (8cf0a75) and `VICTORY_AMBIENT_MOST`
+(77e13a9, taken out upstream in 6395727), as sanchaton's branch has them, and the stand-in for
+reflections, `VICTORY_AMBIENT_SPECULAR` (2db59d4, 9f6fb77). There is no profile for it in
+`gpu-profiles.json`: the stand-in does nothing without the programs named, and those stay in the
+user's own file.
 
 ## Measured
 
@@ -110,11 +112,17 @@ more of the card's time a frame for the builder. The builder was not measured he
 - A title build that moves the images in those tables leaves it doing nothing (logged once).
 - It records on the title's list right after the program's dispatch and replaces the list's compute
   root signature and pipeline; the next dispatch binds the title's again.
+- Until the follow-ups under "Not ported" land: a veil over rooms (without rays the probes hold
+  the sky's light indoors, and nothing here bounds what the air scatters; `AIR`), rooms that go
+  very bright towards a window (what the title's program left counts up to a fixed four times the
+  estimate; `MOST`), and the stand-in's light feeding back into itself (the light it averages is
+  the frame before's, which already holds its own; `ONCE`).
 
 ## How to try it
 
 Put the switches in an opt-in profile in `gpu-profiles.local.json` (git ignores it), for example
-`ambient` with `LEONIDA_AMBIENT=1` and `LEONIDA_AMBIENT_PROGRAMS`. The programs' hashes and names come
-from your game: keep them in that file, never in a commit, an issue or a post. Compare `scripts/measure-run.ps1` runs with and without it in
-the same series folder, twice each. `-Profile` replaces the configured list, so name every profile
-in both runs. Look at rooms lit only by lamps in the shots, and at the frame time in `summary.txt`.
+`ambient` with `LEONIDA_AMBIENT=1` and `LEONIDA_AMBIENT_PROGRAMS`. The programs' hashes and names
+come from your game: keep them in that file, never in a commit, an issue or a post. Compare
+`scripts/measure-run.ps1` runs with and without it in the same series folder, twice each.
+`-Profile` replaces the configured list, so name every profile in both runs. Look at rooms lit
+only by lamps in the shots, and at the frame time in `summary.txt`.
