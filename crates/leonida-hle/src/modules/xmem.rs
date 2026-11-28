@@ -380,16 +380,23 @@ impl Section {
                 "persistent physical section CPU view (LEONIDA_DSTORAGE_PERSISTENT_VIEW=1)"
             );
         }
-        let write_locks = persistent.as_ref().map(|_| {
-            (Mutex::new(vec![false; size.div_ceil(PAGE)]), Condvar::new())
-        });
-        Self { handle, size, persistent, write_locks }
+        let write_locks = persistent
+            .as_ref()
+            .map(|_| (Mutex::new(vec![false; size.div_ceil(PAGE)]), Condvar::new()));
+        Self {
+            handle,
+            size,
+            persistent,
+            write_locks,
+        }
     }
 }
 
-// SAFETY: a section handle may be used from any thread.
+// SAFETY: the handle and its mapped view may be used from any thread.
+// Mutable access to the shared view is confined to page-locked windows.
 unsafe impl Send for Section {}
-// SAFETY: as above.
+// SAFETY: page locks exclude overlapping mutable windows, and an Arc
+// keeps the view mapped until every window has dropped.
 unsafe impl Sync for Section {}
 
 impl Drop for Section {
@@ -408,8 +415,7 @@ impl Drop for Section {
 fn persistent_view_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        on_wine()
-            && std::env::var_os("LEONIDA_DSTORAGE_PERSISTENT_VIEW").is_some_and(|v| v == "1")
+        on_wine() && std::env::var_os("LEONIDA_DSTORAGE_PERSISTENT_VIEW").is_some_and(|v| v == "1")
     })
 }
 
@@ -656,8 +662,9 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
-/// One view per run of consecutive pages, not one per page: each view
-/// costs a map, a commit and an unmap (which flushes every core's TLB).
+/// One window per run of consecutive pages, not one per page. Temporary
+/// views cost a map, a commit and an unmap; the opt-in persistent view
+/// replaces those host calls with page-range locking.
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
@@ -701,13 +708,20 @@ impl PageLocks {
         }
         held[first..end].fill(true);
         drop(held);
-        Some(Self { section, pages: first..end })
+        Some(Self {
+            section,
+            pages: first..end,
+        })
     }
 }
 
 impl Drop for PageLocks {
     fn drop(&mut self) {
-        let (mutex, available) = self.section.write_locks.as_ref().expect("persistent locks are live");
+        let (mutex, available) = self
+            .section
+            .write_locks
+            .as_ref()
+            .expect("persistent locks are live");
         let mut held = mutex.lock().unwrap_or_else(|e| e.into_inner());
         held[self.pages.clone()].fill(false);
         drop(held);
@@ -736,7 +750,10 @@ impl PageWindow {
             let locks = PageLocks::acquire(slice.section.clone(), first, last - first)?;
             WindowBacking::Persistent { locks, at }
         } else {
-            WindowBacking::Temporary { view: View::map(slice, n)?, within }
+            WindowBacking::Temporary {
+                view: View::map(slice, n)?,
+                within,
+            }
         };
         Some(Self { backing, len })
     }
@@ -1500,12 +1517,15 @@ mod tests {
     fn physical_page_window_benchmark() {
         use std::time::Instant;
         const N: usize = 64;
-        const ITERATIONS: usize = 4096;
+        const ITERATIONS: usize = 32768;
         let pages = allocate(N);
         for bytes in [1024, PAGE] {
             let within = if bytes == PAGE { 0 } else { 37 };
             for i in 0..N {
-                page_window(&pages, i * PAGE + within, bytes).unwrap().bytes().fill(0);
+                page_window(&pages, i * PAGE + within, bytes)
+                    .unwrap()
+                    .bytes()
+                    .fill(0);
             }
             let began = Instant::now();
             for i in 0..ITERATIONS {
@@ -1513,12 +1533,18 @@ mod tests {
                 window.bytes().fill((i % 251 + 1) as u8);
                 std::hint::black_box(window.bytes());
             }
-            println!("page-window benchmark bytes={bytes} iterations={ITERATIONS} elapsed_ns={}",
-                began.elapsed().as_nanos());
+            println!(
+                "page-window benchmark bytes={bytes} iterations={ITERATIONS} elapsed_ns={}",
+                began.elapsed().as_nanos()
+            );
             for (i, &page) in pages.iter().enumerate() {
                 let expected = ((ITERATIONS - N + i) % 251 + 1) as u8;
                 let actual = page_bytes(page);
-                assert!(actual[within..within + bytes].iter().all(|&b| b == expected));
+                assert!(
+                    actual[within..within + bytes]
+                        .iter()
+                        .all(|&b| b == expected)
+                );
             }
         }
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
@@ -1549,7 +1575,13 @@ mod tests {
     fn persistent_window_writes_reach_every_alias_and_publish() {
         let pages = allocate_persistent(2);
         assert!(
-            catalog().pages.get(&pages[0]).unwrap().section.persistent.is_some(),
+            catalog()
+                .pages
+                .get(&pages[0])
+                .unwrap()
+                .section
+                .persistent
+                .is_some(),
             "whole-section view was unavailable"
         );
         let reserve = || {
@@ -1573,8 +1605,10 @@ mod tests {
         window.bytes().copy_from_slice(&bytes);
         drop(window);
         pages_written(&pages, offset, bytes.len());
-        let mut expected =
-            vec![(a as usize + offset, bytes.len()), (b as usize + 17, bytes.len())];
+        let mut expected = vec![
+            (a as usize + offset, bytes.len()),
+            (b as usize + 17, bytes.len()),
+        ];
         expected.sort_unstable();
         assert_eq!(shown_at(&pages, offset, bytes.len()), expected);
         // SAFETY: both aliases are mapped read-write and cover these bytes.
@@ -1617,7 +1651,15 @@ mod tests {
         TEST_FAIL_PERSISTENT.with(|fail| fail.set(true));
         let pages = allocate_persistent(1);
         TEST_FAIL_PERSISTENT.with(|fail| fail.set(false));
-        assert!(catalog().pages.get(&pages[0]).unwrap().section.persistent.is_none());
+        assert!(
+            catalog()
+                .pages
+                .get(&pages[0])
+                .unwrap()
+                .section
+                .persistent
+                .is_none()
+        );
         let mut window = page_window(&pages, 3, 2).unwrap();
         assert!(matches!(&window.backing, WindowBacking::Temporary { .. }));
         window.bytes().copy_from_slice(&[0x12, 0x34]);
@@ -1683,7 +1725,10 @@ mod tests {
         let after_release = received.recv_timeout(Duration::from_secs(5));
         overlap.join().unwrap();
         disjoint.join().unwrap();
-        assert!(matches!(before_release, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            before_release,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         assert!(independent.is_ok());
         assert!(after_release.is_ok());
         assert_eq!(before, [17; 4]);

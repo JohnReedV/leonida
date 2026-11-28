@@ -236,6 +236,19 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
+For the optional Wine/Proton physical-page write optimization, add `"wine-page-windows"` to
+that same `profiles` list, keeping your other selected profiles. For example:
+
+```toml
+[graphics]
+profiles = ["nvidia-code-tables", "wine-page-windows"]
+```
+
+Launch normally using the Linux steps above. Remove `"wine-page-windows"` to turn it off.
+It reuses CPU mappings for DirectStorage writes and is ignored on native Windows. It is off
+by default; the measured benefit is in a synthetic CPU benchmark, not gameplay FPS. See the
+[results and limits](docs/notes/2026-11-28-persistent-page-windows.md).
+
 Environment overrides take precedence over TOML settings, which take precedence over profiles. For example,
 an explicit `LEONIDA_QUEUE2=0` still wins. `LEONIDA_PROFILE` overrides the profile list, except the existing
 diagnostics value `1`, which enables the CPU sampler and leaves graphics selection to the config. Run

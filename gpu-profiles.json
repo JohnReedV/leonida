@@ -70,6 +70,15 @@
       "match": {},
       "measured": "RTX 3080 12 GB, Ryzen 7 7800X3D, driver 621.24, first rooms, two pairs of unattended runs, 2026-11-26: usual frame 156.5 -> 142 and 145 -> 130.5 ms; host copies of textures made again 14,986 -> 8,545 and 17,149 -> 5,674; but passes that made none for lack of room 96 -> 319 and 12 -> 390. RTX 4070 Ti SUPER 16 GB, Ryzen 9 7900X, driver 621.40, e2f881f, first rooms, two pairs (tester ondra), 2026-11-27: median frame 223.0 -> 227.0 and 260.8 -> 268.0 ms, no gain. Opt-in: it has helped only on the 12 GB card so far.",
       "env": { "LEONIDA_TEXTURE_KEEP": "1" }
+    },
+    {
+      "name": "wine-page-windows",
+      "opt_in": true,
+      "match": {},
+      "measured": "i9-14900KS, 64 GB, Pop!_OS 22.04, Proton 11.0, 2026-11-28: synthetic physical-page write benchmark; CPU timings and unattended run limits are in docs/notes/2026-11-28-persistent-page-windows.md. Host GPU: RTX 5090, driver 580.173.02; GPU unused by the benchmark. Gameplay FPS improvement is unmeasured. Wine only; off by default.",
+      "env": {
+        "LEONIDA_DSTORAGE_PERSISTENT_VIEW": "1"
+      }
     }
   ]
 }
