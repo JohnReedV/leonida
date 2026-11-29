@@ -1004,8 +1004,8 @@ pub(crate) struct PreludeUpload {
 /// a face drawn as coloured specks or blue with lines for a whole scene.
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA 3f6ba011 (PR #33), where it is
-/// on unless switched off; here off by default and set by the profiles that
-/// turn on both `LEONIDA_THIN` and `LEONIDA_PRELUDE_UPLOADS`.
+/// on unless switched off; here off by default and set by no profile, since
+/// runs on an RTX 3080 showed no gain (docs/notes/2026-11-29-prelude-recheck.md).
 fn prelude_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
