@@ -8,14 +8,10 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const BASE: [&str; 8] = [
+const BASE: [&str; 4] = [
     "LEONIDA_ASYNC_SUBMIT",
-    "LEONIDA_QUEUE2",
     "LEONIDA_INDIRECT_WINDOW",
-    "LEONIDA_COPY_PLAIN",
     "LEONIDA_JOIN_PARTS",
-    "LEONIDA_BACK_OWN_VIEW",
-    "LEONIDA_INDIRECT_GATHER",
     "LEONIDA_CARD_REHASH_RUNS",
 ];
 
@@ -113,7 +109,7 @@ fn absent(plan: &Value, name: &str) {
 }
 
 #[test]
-fn graphics_defaults_report_eight_base_settings_without_card_windows() {
+fn graphics_defaults_report_the_base_settings_without_card_windows() {
     let fixture = Fixture::new("");
     let plan = fixture.graphics(&[]);
     assert_eq!(plan["profiles"], json!(["base"]));
@@ -121,22 +117,18 @@ fn graphics_defaults_report_eight_base_settings_without_card_windows() {
     for name in BASE {
         setting(&plan, name, "1", "profile:base");
     }
-    for name in [
-        "LEONIDA_CARD_WINDOWS_MB",
-        "LEONIDA_WINDOW_UPLOAD",
-        "LEONIDA_TEXTURE_ROOM_PERCENT",
-    ] {
+    for name in ["LEONIDA_CARD_WINDOWS_MB", "LEONIDA_TEXTURE_ROOM_PERCENT"] {
         absent(&plan, name);
     }
 }
 
 #[test]
 fn graphics_sources_report_environment_over_config_over_profiles() {
-    let fixture = Fixture::new("[graphics]\nasync_submit = false\nqueue2 = 3\n");
-    let plan = fixture.graphics(&[("LEONIDA_QUEUE2", "2")]);
+    let fixture = Fixture::new("[graphics]\nasync_submit = false\nindirect_window = false\n");
+    let plan = fixture.graphics(&[("LEONIDA_INDIRECT_WINDOW", "2")]);
     setting(&plan, "LEONIDA_ASYNC_SUBMIT", "0", "config");
-    setting(&plan, "LEONIDA_QUEUE2", "2", "environment");
-    setting(&plan, "LEONIDA_INDIRECT_GATHER", "1", "profile:base");
+    setting(&plan, "LEONIDA_INDIRECT_WINDOW", "2", "environment");
+    setting(&plan, "LEONIDA_CARD_REHASH_RUNS", "1", "profile:base");
     absent(&plan, "LEONIDA_CONFIG");
     absent(&plan, "LEONIDA_CACHE_DIR");
 }
@@ -155,7 +147,7 @@ fn graphics_none_and_empty_profile_lists_preserve_config_values() {
     assert_eq!(plan["profiles"], json!([]));
     setting(&plan, "LEONIDA_ASYNC_SUBMIT", "0", "config");
     absent(&plan, "LEONIDA_CARD_WINDOWS_MB");
-    absent(&plan, "LEONIDA_QUEUE2");
+    absent(&plan, "LEONIDA_INDIRECT_WINDOW");
 }
 
 #[test]
@@ -164,7 +156,6 @@ fn graphics_environment_profile_selection_overrides_config_selection() {
     let plan = fixture.graphics(&[("LEONIDA_PROFILE", "card-windows")]);
     assert_eq!(plan["profiles"], json!(["base", "card-windows"]));
     setting(&plan, "LEONIDA_CARD_WINDOWS_MB", "4096", "config");
-    setting(&plan, "LEONIDA_WINDOW_UPLOAD", "1", "profile:card-windows");
     setting(
         &plan,
         "LEONIDA_TEXTURE_ROOM_PERCENT",
@@ -176,12 +167,15 @@ fn graphics_environment_profile_selection_overrides_config_selection() {
 #[test]
 fn graphics_off_preserves_only_explicit_switches() {
     let fixture = Fixture::new(
-        "[graphics]\nprofiles = [\"card-windows\"]\nasync_submit = false\nqueue2 = 3\n",
+        "[graphics]\nprofiles = [\"card-windows\"]\nasync_submit = false\njoin_parts = true\n",
     );
-    let plan = fixture.graphics(&[("LEONIDA_GRAPHICS_OFF", "1"), ("LEONIDA_QUEUE2", "2")]);
+    let plan = fixture.graphics(&[
+        ("LEONIDA_GRAPHICS_OFF", "1"),
+        ("LEONIDA_INDIRECT_WINDOW", "2"),
+    ]);
     assert_eq!(plan["profiles"], json!([]));
-    assert_eq!(plan["settings"], json!({"LEONIDA_QUEUE2": "2"}));
-    setting(&plan, "LEONIDA_QUEUE2", "2", "environment");
+    assert_eq!(plan["settings"], json!({"LEONIDA_INDIRECT_WINDOW": "2"}));
+    setting(&plan, "LEONIDA_INDIRECT_WINDOW", "2", "environment");
     absent(&plan, "LEONIDA_GRAPHICS_OFF");
 }
 
@@ -191,19 +185,19 @@ fn graphics_local_profiles_follow_catalog_order_and_preserve_user_overrides() {
         Fixture::new("[graphics]\nprofiles = [\"last\", \"first\"]\nasync_submit = false\n");
     fixture.local(json!({"profiles": [
         {"name": "first", "opt_in": true, "env": {
-            "LEONIDA_JOIN_PARTS": "0", "LEONIDA_ASYNC_SUBMIT": "1", "LEONIDA_QUEUE2": "3"
+            "LEONIDA_JOIN_PARTS": "0", "LEONIDA_ASYNC_SUBMIT": "1", "LEONIDA_INDIRECT_WINDOW": "3"
         }},
         {"name": "last", "opt_in": true, "env": {
             "LEONIDA_JOIN_PARTS": null, "LEONIDA_ASYNC_SUBMIT": null,
-            "LEONIDA_QUEUE2": null, "LEONIDA_COPY_PLAIN": "0"
+            "LEONIDA_INDIRECT_WINDOW": null, "LEONIDA_TEXTURE_ROOM_PERCENT": "60"
         }}
     ]}));
-    let plan = fixture.graphics(&[("LEONIDA_QUEUE2", "2")]);
+    let plan = fixture.graphics(&[("LEONIDA_INDIRECT_WINDOW", "2")]);
     assert_eq!(plan["profiles"], json!(["base", "first", "last"]));
     absent(&plan, "LEONIDA_JOIN_PARTS");
     setting(&plan, "LEONIDA_ASYNC_SUBMIT", "0", "config");
-    setting(&plan, "LEONIDA_QUEUE2", "2", "environment");
-    setting(&plan, "LEONIDA_COPY_PLAIN", "0", "profile:last");
+    setting(&plan, "LEONIDA_INDIRECT_WINDOW", "2", "environment");
+    setting(&plan, "LEONIDA_TEXTURE_ROOM_PERCENT", "60", "profile:last");
 }
 
 #[test]
@@ -217,7 +211,7 @@ fn graphics_local_catalog_is_relative_to_the_explicit_config() {
     std::fs::write(
         config_dir.join("gpu-profiles.local.json"),
         serde_json::to_vec(&json!({"profiles": [{
-            "name": "placed", "env": {"LEONIDA_COPY_PLAIN": "0"}
+            "name": "placed", "env": {"LEONIDA_TEXTURE_ROOM_PERCENT": "60"}
         }]}))
         .unwrap(),
     )
@@ -230,7 +224,7 @@ fn graphics_local_catalog_is_relative_to_the_explicit_config() {
         .unwrap();
     let plan = graphics_output(output);
     assert_eq!(plan["profiles"], json!(["base", "placed"]));
-    setting(&plan, "LEONIDA_COPY_PLAIN", "0", "profile:placed");
+    setting(&plan, "LEONIDA_TEXTURE_ROOM_PERCENT", "60", "profile:placed");
 }
 
 #[test]
@@ -238,7 +232,7 @@ fn graphics_local_catalog_uses_cwd_when_no_config_exists() {
     let fixture = Fixture::new("");
     std::fs::remove_file(&fixture.config).unwrap();
     fixture.local(json!({"profiles": [{
-        "name": "from-cwd", "env": {"LEONIDA_COPY_PLAIN": "0"}
+        "name": "from-cwd", "env": {"LEONIDA_TEXTURE_ROOM_PERCENT": "60"}
     }]}));
     let output = fixture
         .command()
@@ -248,7 +242,7 @@ fn graphics_local_catalog_uses_cwd_when_no_config_exists() {
         .unwrap();
     let plan = graphics_output(output);
     assert_eq!(plan["profiles"], json!(["base", "from-cwd"]));
-    setting(&plan, "LEONIDA_COPY_PLAIN", "0", "profile:from-cwd");
+    setting(&plan, "LEONIDA_TEXTURE_ROOM_PERCENT", "60", "profile:from-cwd");
 }
 
 #[test]
@@ -398,7 +392,7 @@ fn write_environment_probe(path: &Path, expected: u8) {
     ];
     bytes[0x200..0x200 + entry.len()].copy_from_slice(&entry);
     for (at, text) in [
-        (0x240, b"LEONIDA_QUEUE2\0".as_slice()),
+        (0x240, b"LEONIDA_INDIRECT_WINDOW\0".as_slice()),
         (0x2b0, b"KERNEL32.dll\0".as_slice()),
         (0x2e2, b"GetEnvironmentVariableA\0".as_slice()),
     ] {
@@ -423,10 +417,10 @@ fn write_environment_probe(path: &Path, expected: u8) {
 fn graphics_plan_reaches_the_actual_title_environment() {
     let cases: [(&str, &[(&str, &str)], &str, &str); 3] = [
         ("", &[], "1", "profile:base"),
-        ("[graphics]\nqueue2 = 0\n", &[], "0", "config"),
+        ("[graphics]\nindirect_window = false\n", &[], "0", "config"),
         (
-            "[graphics]\nqueue2 = 0\n",
-            &[("LEONIDA_QUEUE2", "2")],
+            "[graphics]\nindirect_window = false\n",
+            &[("LEONIDA_INDIRECT_WINDOW", "2")],
             "2",
             "environment",
         ),
@@ -434,7 +428,7 @@ fn graphics_plan_reaches_the_actual_title_environment() {
     for (config, env, expected, source) in cases {
         let fixture = Fixture::new(config);
         let plan = fixture.graphics(env);
-        setting(&plan, "LEONIDA_QUEUE2", expected, source);
+        setting(&plan, "LEONIDA_INDIRECT_WINDOW", expected, source);
         let probe = fixture.path("graphics-probe.exe");
         write_environment_probe(&probe, expected.as_bytes()[0]);
         let mut command = fixture.command();

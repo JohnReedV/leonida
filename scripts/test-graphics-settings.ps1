@@ -38,8 +38,8 @@ function Invoke-SyntheticLeonida {
     $profiles = @()
     if ($env:LEONIDA_GRAPHICS_OFF -ne '1') {
         $profiles = @('base', 'synthetic')
-        $settings['LEONIDA_COPY_PLAIN'] = '1'
-        $sources['LEONIDA_COPY_PLAIN'] = 'profile:base'
+        $settings['LEONIDA_INDIRECT_WINDOW'] = '1'
+        $sources['LEONIDA_INDIRECT_WINDOW'] = 'profile:base'
         $settings['LEONIDA_JOIN_PARTS'] = '0'
         $sources['LEONIDA_JOIN_PARTS'] = 'config'
     }
@@ -64,9 +64,9 @@ try {
         'native query changed the caller console encoding'
     Assert-Graphics ($plan.profiles -join ',' -eq 'base,synthetic') 'native profiles were lost'
     Assert-Graphics ($env:LEONIDA_ASYNC_SUBMIT -eq '0') 'explicit override was changed'
-    Assert-Graphics (-not (Test-Path Env:LEONIDA_COPY_PLAIN)) 'profile leaked into the shell'
+    Assert-Graphics (-not (Test-Path Env:LEONIDA_INDIRECT_WINDOW)) 'profile leaked into the shell'
     $switches = @(Get-LeonidaGraphicsSwitches $plan)
-    Assert-Graphics ($switches -contains 'LEONIDA_COPY_PLAIN=1') 'profile missing from report'
+    Assert-Graphics ($switches -contains 'LEONIDA_INDIRECT_WINDOW=1') 'profile missing from report'
     Assert-Graphics ($switches -contains 'LEONIDA_JOIN_PARTS=0') 'TOML setting missing from report'
     Assert-Graphics ($switches -contains 'LEONIDA_ASYNC_SUBMIT=0') 'override missing from report'
     Assert-Graphics (@(Get-LeonidaGraphicsSwitches $plan -Short) -contains 'JOIN_PARTS=0') `
@@ -88,8 +88,8 @@ try {
     Assert-Graphics ((Format-LeonidaGraphicsSwitch $private '1') -notmatch 'Private') `
         'an invalid switch name leaked into the report'
     foreach ($value in '0', '1', '3072', '0x10', 'alt', 'on', 'off') {
-        Assert-Graphics ((Format-LeonidaGraphicsSwitch 'LEONIDA_QUEUE2' $value) -eq
-            "LEONIDA_QUEUE2=$value") 'safe switch value was lost'
+        Assert-Graphics ((Format-LeonidaGraphicsSwitch 'LEONIDA_CARD_WINDOWS_MB' $value) -eq
+            "LEONIDA_CARD_WINDOWS_MB=$value") 'safe switch value was lost'
     }
 
     $prior = Save-LeonidaEnvironment
@@ -127,7 +127,7 @@ try {
 
     $script:queryMode = 'stderr'
     $plan = Get-LeonidaGraphics 'Invoke-SyntheticLeonida' -WarningAction SilentlyContinue
-    Assert-Graphics ($plan.settings.LEONIDA_COPY_PLAIN -eq '1') 'stderr corrupted native JSON'
+    Assert-Graphics ($plan.settings.LEONIDA_INDIRECT_WINDOW -eq '1') 'stderr corrupted native JSON'
     $script:queryMode = 'invalid'
     Assert-GraphicsThrows { Get-LeonidaGraphics 'Invoke-SyntheticLeonida' } 'invalid JSON'
     $script:queryMode = 'failure'
@@ -178,14 +178,14 @@ try {
             # Construct non-ASCII text without requiring a BOM in this PowerShell 5.1 script.
             $unicodeName = 'test-' + [char]0x6e2c + [char]0x5b9a
             $catalog = @{ profiles = @(@{
-                name = $unicodeName; opt_in = $true; env = @{ LEONIDA_QUEUE2 = '2' }
+                name = $unicodeName; opt_in = $true; env = @{ LEONIDA_CARD_WINDOWS_MB = '2' }
             }) } | ConvertTo-Json -Depth 4
             [IO.File]::WriteAllText((Join-Path $temporary 'gpu-profiles.local.json'), $catalog)
             $env:LEONIDA_PROFILE = $unicodeName
             $plan = Get-LeonidaGraphics $Exe
             Assert-Graphics ($plan.profiles -contains $unicodeName) `
                 'native Unicode profile was corrupted'
-            Assert-Graphics ($plan.sources.LEONIDA_QUEUE2 -ceq "profile:$unicodeName") `
+            Assert-Graphics ($plan.sources.LEONIDA_CARD_WINDOWS_MB -ceq "profile:$unicodeName") `
                 'native Unicode source was corrupted'
             if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
                 Set-LeonidaEmptyEnvironment 'LEONIDA_ASYNC_SUBMIT'

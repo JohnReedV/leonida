@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 const CATALOG: &str = include_str!("../../../gpu-profiles.json");
@@ -41,26 +42,39 @@ pub struct GraphicsSettings {
     /// Omitted: match the adapter. Empty or containing `none`: apply no profiles.
     pub profiles: Option<Vec<String>>,
     pub async_submit: Option<bool>,
-    pub async_present: Option<bool>,
-    pub queue2: Option<u8>,
     pub indirect_window: Option<bool>,
-    pub copy_plain: Option<bool>,
     pub join_parts: Option<bool>,
-    pub back_own_view: Option<bool>,
-    pub indirect_gather: Option<bool>,
     pub card_rehash_runs: Option<bool>,
-    pub window_upload: Option<bool>,
     pub card_windows_mb: Option<u64>,
     pub texture_room_percent: Option<u8>,
     pub texture_stage_mb: Option<u64>,
+    // Nothing has read these keys' switches since the renderer swap (#128).
+    // Older files still load: any value is taken and ignored (`retired`).
+    async_present: Option<IgnoredAny>,
+    queue2: Option<IgnoredAny>,
+    copy_plain: Option<IgnoredAny>,
+    back_own_view: Option<IgnoredAny>,
+    indirect_gather: Option<IgnoredAny>,
+    window_upload: Option<IgnoredAny>,
 }
 
 impl GraphicsSettings {
+    /// The keys of this section that are read and ignored and were given.
+    pub fn retired(&self) -> Vec<&'static str> {
+        [
+            ("async_present", self.async_present.is_some()),
+            ("queue2", self.queue2.is_some()),
+            ("copy_plain", self.copy_plain.is_some()),
+            ("back_own_view", self.back_own_view.is_some()),
+            ("indirect_gather", self.indirect_gather.is_some()),
+            ("window_upload", self.window_upload.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, given)| given.then_some(key))
+        .collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.queue2.is_none_or(|n| n <= 3),
-            "[graphics].queue2 must be between 0 and 3"
-        );
         ensure!(
             self.card_windows_mb.is_none_or(|n| n <= u64::MAX >> 20),
             "[graphics].card_windows_mb is too large to convert to bytes"
@@ -87,21 +101,15 @@ impl GraphicsSettings {
         let mut values = Environment::new();
         for (name, value) in [
             ("ASYNC_SUBMIT", self.async_submit),
-            ("ASYNC_PRESENT", self.async_present),
             ("INDIRECT_WINDOW", self.indirect_window),
-            ("COPY_PLAIN", self.copy_plain),
             ("JOIN_PARTS", self.join_parts),
-            ("BACK_OWN_VIEW", self.back_own_view),
-            ("INDIRECT_GATHER", self.indirect_gather),
             ("CARD_REHASH_RUNS", self.card_rehash_runs),
-            ("WINDOW_UPLOAD", self.window_upload),
         ] {
             if let Some(value) = value {
                 values.insert(format!("LEONIDA_{name}"), u8::from(value).to_string());
             }
         }
         for (name, value) in [
-            ("QUEUE2", self.queue2.map(u64::from)),
             ("CARD_WINDOWS_MB", self.card_windows_mb),
             (
                 "TEXTURE_ROOM_PERCENT",
@@ -274,6 +282,9 @@ pub fn load(
     gpu: Option<Adapter>,
     env: &Environment,
 ) -> Result<Plan> {
+    for key in settings.retired() {
+        eprintln!("[graphics].{key} does nothing any more and is ignored; it can be removed");
+    }
     let env = normalized(env);
     let disabled = env
         .get("LEONIDA_GRAPHICS_OFF")
@@ -602,12 +613,8 @@ mod tests {
     fn automatic_defaults_are_exactly_the_measured_base() {
         let expected = env(&[
             ("LEONIDA_ASYNC_SUBMIT", "1"),
-            ("LEONIDA_QUEUE2", "1"),
             ("LEONIDA_INDIRECT_WINDOW", "1"),
-            ("LEONIDA_COPY_PLAIN", "1"),
             ("LEONIDA_JOIN_PARTS", "1"),
-            ("LEONIDA_BACK_OWN_VIEW", "1"),
-            ("LEONIDA_INDIRECT_GATHER", "1"),
             ("LEONIDA_CARD_REHASH_RUNS", "1"),
         ]);
         for gpu in [gpu(), None] {
@@ -684,27 +691,32 @@ mod tests {
 
     #[test]
     fn correctness_profiles_are_opt_in_and_respect_environment_overrides() {
-        for (profile, key) in [
-            ("nvidia-code-tables", "LEONIDA_CODE_TABLE_CHUNKS"),
-            ("readback-order", "LEONIDA_READBACK_ORDER"),
-        ] {
-            let automatic = resolve(&GraphicsSettings::default(), gpu(), &env(&[]), None).unwrap();
-            assert!(!automatic.settings.contains_key(key));
-            assert!(!automatic.profiles.iter().any(|name| name == profile));
+        let (profile, key) = ("nvidia-code-tables", "LEONIDA_CODE_TABLE_CHUNKS");
+        let automatic = resolve(&GraphicsSettings::default(), gpu(), &env(&[]), None).unwrap();
+        assert!(!automatic.settings.contains_key(key));
+        assert!(!automatic.profiles.iter().any(|name| name == profile));
 
-            let settings = GraphicsSettings {
-                profiles: Some(vec![profile.into()]),
-                ..Default::default()
-            };
-            let selected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
-            assert_eq!(selected.profiles, ["base", profile]);
-            assert_eq!(selected.settings[key], "1");
-            assert_eq!(selected.sources[key], format!("profile:{profile}"));
+        let settings = GraphicsSettings {
+            profiles: Some(vec![profile.into()]),
+            ..Default::default()
+        };
+        let selected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(selected.profiles, ["base", profile]);
+        assert_eq!(selected.settings[key], "1");
+        assert_eq!(selected.sources[key], format!("profile:{profile}"));
 
-            let overridden = resolve(&settings, gpu(), &env(&[(key, "0")]), None).unwrap();
-            assert_eq!(overridden.settings[key], "0");
-            assert_eq!(overridden.sources[key], "environment");
-        }
+        let overridden = resolve(&settings, gpu(), &env(&[(key, "0")]), None).unwrap();
+        assert_eq!(overridden.settings[key], "0");
+        assert_eq!(overridden.sources[key], "environment");
+
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["readback-order".into()]),
+            ..Default::default()
+        };
+        let selected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert!(!automatic.profiles.iter().any(|name| name == "readback-order"));
+        assert_eq!(selected.profiles, ["base", "readback-order"]);
+        assert_eq!(selected.settings, automatic.settings);
     }
 
     #[test]
@@ -760,7 +772,6 @@ mod tests {
             ("LEONIDA_PAGE_WINDOW_LOCK", "0"),
             ("LEONIDA_UINT_IMAGES", "0"),
             ("LEONIDA_CODE_TABLE_CHUNKS", "0"),
-            ("LEONIDA_READBACK_ORDER", "0"),
             ("LEONIDA_THIN", "0"),
         ]);
         let disabled = resolve(&settings, gpu(), &overrides, None).unwrap();
@@ -796,7 +807,7 @@ mod tests {
             assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
             assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
             assert!(!plan.settings.contains_key("LEONIDA_THIN"));
-            assert_eq!(plan.settings["LEONIDA_READBACK_ORDER"], "1");
+            assert!(!plan.settings.contains_key("LEONIDA_READBACK_ORDER"));
             assert!(!plan.settings.contains_key("LEONIDA_CODE_TABLE_CHUNKS"));
             let explicit = resolve(
                 &GraphicsSettings::default(),
@@ -806,14 +817,14 @@ mod tests {
                         "LEONIDA_PROFILE",
                         "proton,nvidia-code-tables,proton-pipeline-wait",
                     ),
-                    ("LEONIDA_READBACK_ORDER", "0"),
+                    ("LEONIDA_PAGE_WINDOW_LOCK", "0"),
                     ("LEONIDA_PIPELINE_WAIT_CAP_MS", "0"),
                 ]),
                 None,
             )
             .unwrap();
             assert_eq!(explicit.settings["LEONIDA_CODE_TABLE_CHUNKS"], "1");
-            assert_eq!(explicit.settings["LEONIDA_READBACK_ORDER"], "0");
+            assert_eq!(explicit.settings["LEONIDA_PAGE_WINDOW_LOCK"], "0");
             assert_eq!(explicit.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "0");
         }
     }
@@ -822,12 +833,12 @@ mod tests {
     fn preset_members_keep_catalog_order_and_local_overrides() {
         let local = local(json!([
             { "name": "local-proton", "opt_in": true, "presets": ["proton"],
-              "env": { "LEONIDA_READBACK_ORDER": "0" } }
+              "env": { "LEONIDA_PAGE_WINDOW_LOCK": "0" } }
         ]));
         let selected = env(&[("LEONIDA_PROFILE", "proton,readback-order")]);
         let plan = resolve(&GraphicsSettings::default(), gpu(), &selected, Some(&local)).unwrap();
-        assert_eq!(plan.settings["LEONIDA_READBACK_ORDER"], "0");
-        assert_eq!(plan.sources["LEONIDA_READBACK_ORDER"], "profile:local-proton");
+        assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "0");
+        assert_eq!(plan.sources["LEONIDA_PAGE_WINDOW_LOCK"], "profile:local-proton");
         assert_eq!(
             plan.profiles.iter().filter(|name| *name == "readback-order").count(),
             1
@@ -875,29 +886,30 @@ mod tests {
         .unwrap();
         assert_eq!(plan.profiles, ["base", "card-windows"]);
         assert_eq!(plan.settings["LEONIDA_CARD_WINDOWS_MB"], "3072");
-        assert_eq!(plan.settings["LEONIDA_WINDOW_UPLOAD"], "1");
         assert_eq!(plan.settings["LEONIDA_TEXTURE_ROOM_PERCENT"], "70");
     }
 
     #[test]
-    fn async_present_maps_and_environment_wins() {
-        let settings = GraphicsSettings {
-            async_present: Some(true),
-            ..Default::default()
-        };
-        let plan = resolve(&settings, gpu(), &env(&[]), None).unwrap();
-        assert_eq!(plan.settings["LEONIDA_ASYNC_PRESENT"], "1");
-        assert_eq!(plan.sources["LEONIDA_ASYNC_PRESENT"], "config");
-
-        let plan = resolve(
-            &settings,
-            gpu(),
-            &env(&[("LEONIDA_ASYNC_PRESENT", "0")]),
-            None,
+    fn retired_keys_still_load_and_set_nothing() {
+        let settings: GraphicsSettings = toml::from_str(
+            "async_present = true\nqueue2 = 4\ncopy_plain = false\nback_own_view = 'x'\n\
+             indirect_gather = true\nwindow_upload = -1\nasync_submit = false\n",
         )
         .unwrap();
-        assert_eq!(plan.settings["LEONIDA_ASYNC_PRESENT"], "0");
-        assert_eq!(plan.sources["LEONIDA_ASYNC_PRESENT"], "environment");
+        assert_eq!(
+            settings.retired(),
+            [
+                "async_present", "queue2", "copy_plain", "back_own_view", "indirect_gather",
+                "window_upload",
+            ]
+        );
+        let plan = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        let mut expected = resolve(&GraphicsSettings::default(), gpu(), &env(&[]), None)
+            .unwrap()
+            .settings;
+        expected.insert("LEONIDA_ASYNC_SUBMIT".into(), "0".into());
+        assert_eq!(plan.settings, expected);
+        assert!(GraphicsSettings::default().retired().is_empty());
     }
 
     #[test]
@@ -940,16 +952,16 @@ mod tests {
     fn environment_then_toml_then_profile_and_empty_is_explicit() {
         let settings = GraphicsSettings {
             async_submit: Some(false),
-            queue2: Some(2),
-            copy_plain: Some(false),
+            card_windows_mb: Some(2048),
+            indirect_window: Some(false),
             ..Default::default()
         };
         let plan = resolve(
             &settings,
             gpu(),
             &env(&[
-                ("leonida_queue2", "0"),
-                ("LEONIDA_COPY_PLAIN", ""),
+                ("leonida_card_windows_mb", "0"),
+                ("LEONIDA_INDIRECT_WINDOW", ""),
                 ("LEONIDA_JOIN_PARTS", "alt"),
                 ("LEONIDA_CAPTURE", "C:/測定/capture"),
                 ("LEONIDA_CONFIG", "private.toml"),
@@ -960,9 +972,9 @@ mod tests {
         .unwrap();
         assert_eq!(plan.settings["LEONIDA_ASYNC_SUBMIT"], "0");
         assert_eq!(plan.sources["LEONIDA_ASYNC_SUBMIT"], "config");
-        assert_eq!(plan.settings["LEONIDA_QUEUE2"], "0");
-        assert_eq!(plan.sources["LEONIDA_QUEUE2"], "environment");
-        assert_eq!(plan.settings["LEONIDA_COPY_PLAIN"], "");
+        assert_eq!(plan.settings["LEONIDA_CARD_WINDOWS_MB"], "0");
+        assert_eq!(plan.sources["LEONIDA_CARD_WINDOWS_MB"], "environment");
+        assert_eq!(plan.settings["LEONIDA_INDIRECT_WINDOW"], "");
         assert_eq!(plan.settings["LEONIDA_JOIN_PARTS"], "alt");
         assert_eq!(plan.settings["LEONIDA_CAPTURE"], "C:/測定/capture");
         assert!(!plan.settings.contains_key("LEONIDA_CONFIG"));
@@ -972,11 +984,16 @@ mod tests {
     #[test]
     fn local_order_null_and_user_overrides_preserve_all_layers() {
         let local = local(json!([
-            { "name": "first", "env": { "LEONIDA_QUEUE2": "2", "LEONIDA_INDIRECT_SINGLE": "1" } },
-            { "name": "last", "env": { "LEONIDA_QUEUE2": null, "LEONIDA_INDIRECT_SINGLE": "0", "LEONIDA_COPY_PLAIN": null } }
+            { "name": "first", "env": {
+                "LEONIDA_CARD_WINDOWS_MB": "2", "LEONIDA_INDIRECT_SINGLE": "1"
+            } },
+            { "name": "last", "env": {
+                "LEONIDA_CARD_WINDOWS_MB": null, "LEONIDA_INDIRECT_SINGLE": "0",
+                "LEONIDA_TEXTURE_ROOM_PERCENT": null
+            } }
         ]));
         let settings = GraphicsSettings {
-            queue2: Some(3),
+            card_windows_mb: Some(3),
             ..Default::default()
         };
         let plan = resolve(
@@ -987,12 +1004,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.profiles, ["base", "first", "last"]);
-        assert_eq!(plan.settings["LEONIDA_QUEUE2"], "3");
-        assert_eq!(plan.sources["LEONIDA_QUEUE2"], "config");
+        assert_eq!(plan.settings["LEONIDA_CARD_WINDOWS_MB"], "3");
+        assert_eq!(plan.sources["LEONIDA_CARD_WINDOWS_MB"], "config");
         assert_eq!(plan.settings["LEONIDA_INDIRECT_SINGLE"], "1");
         assert_eq!(plan.sources["LEONIDA_INDIRECT_SINGLE"], "environment");
-        assert!(!plan.settings.contains_key("LEONIDA_COPY_PLAIN"));
-        assert!(!plan.sources.contains_key("LEONIDA_COPY_PLAIN"));
+        assert!(!plan.settings.contains_key("LEONIDA_TEXTURE_ROOM_PERCENT"));
+        assert!(!plan.sources.contains_key("LEONIDA_TEXTURE_ROOM_PERCENT"));
     }
 
     #[test]
@@ -1004,12 +1021,12 @@ mod tests {
         ] {
             let settings = GraphicsSettings {
                 profiles: Some(names),
-                queue2: Some(3),
+                card_windows_mb: Some(3),
                 ..Default::default()
             };
             let plan = resolve(&settings, gpu(), &env(&[]), Some("broken json")).unwrap();
             assert!(plan.profiles.is_empty());
-            assert_eq!(plan.settings, env(&[("LEONIDA_QUEUE2", "3")]));
+            assert_eq!(plan.settings, env(&[("LEONIDA_CARD_WINDOWS_MB", "3")]));
         }
         let settings = GraphicsSettings {
             async_submit: Some(true),
@@ -1021,13 +1038,13 @@ mod tests {
             &env(&[
                 ("LEONIDA_GRAPHICS_OFF", "1"),
                 ("LEONIDA_PROFILE", "missing"),
-                ("LEONIDA_QUEUE2", "2"),
+                ("LEONIDA_CARD_WINDOWS_MB", "2"),
             ]),
             Some("broken json"),
         )
         .unwrap();
         assert!(plan.profiles.is_empty());
-        assert_eq!(plan.settings, env(&[("LEONIDA_QUEUE2", "2")]));
+        assert_eq!(plan.settings, env(&[("LEONIDA_CARD_WINDOWS_MB", "2")]));
     }
 
     #[test]
@@ -1213,7 +1230,7 @@ mod tests {
         }
         for profile in [
             json!({ "name": "", "env": {} }),
-            json!({ "name": "bad", "env": { "LEONIDA_QUEUE2": "\u{0}" } }),
+            json!({ "name": "bad", "env": { "LEONIDA_JOIN_PARTS": "\u{0}" } }),
             json!({ "name": "bad", "match": { "min_vram_mb": 2, "max_vram_mb": 1 }, "env": {} }),
             json!({ "name": "bad", "match": { "name": "[" }, "env": {} }),
             json!({ "name": "bad", "match": { "vendor": "nvida" }, "env": {} }),
@@ -1234,7 +1251,6 @@ mod tests {
     #[test]
     fn toml_ranges_types_and_unknown_fields_are_checked() {
         for text in [
-            "queue2 = 4",
             "card_windows_mb = 17592186044416",
             "texture_room_percent = 49",
             "texture_room_percent = 98",
@@ -1244,7 +1260,7 @@ mod tests {
             assert!(settings.validate().is_err(), "{text}");
         }
         for text in [
-            "queue2 = -1",
+            "texture_room_percent = -1",
             "async_submit = 1",
             "copy_plian = true",
             "profiles = 'base'",
@@ -1252,8 +1268,6 @@ mod tests {
             assert!(toml::from_str::<GraphicsSettings>(text).is_err(), "{text}");
         }
         for text in [
-            "queue2 = 0",
-            "queue2 = 3",
             "card_windows_mb = 17592186044415",
             "texture_room_percent = 50",
             "texture_room_percent = 97",
@@ -1268,10 +1282,9 @@ mod tests {
     #[test]
     fn all_toml_switches_have_the_expected_environment_mapping() {
         let settings: GraphicsSettings = toml::from_str(
-            "profiles = []\nasync_submit = false\nqueue2 = 3\nindirect_window = true\n\
-             copy_plain = false\njoin_parts = true\nback_own_view = false\n\
-             indirect_gather = true\ncard_rehash_runs = false\nwindow_upload = true\n\
-             card_windows_mb = 4096\ntexture_room_percent = 97\n",
+            "profiles = []\nasync_submit = false\nindirect_window = true\njoin_parts = true\n\
+             card_rehash_runs = false\ncard_windows_mb = 4096\ntexture_room_percent = 97\n\
+             texture_stage_mb = 512\n",
         )
         .unwrap();
         let plan = resolve(&settings, None, &env(&[]), None).unwrap();
@@ -1279,28 +1292,24 @@ mod tests {
             plan.settings,
             env(&[
                 ("LEONIDA_ASYNC_SUBMIT", "0"),
-                ("LEONIDA_QUEUE2", "3"),
                 ("LEONIDA_INDIRECT_WINDOW", "1"),
-                ("LEONIDA_COPY_PLAIN", "0"),
                 ("LEONIDA_JOIN_PARTS", "1"),
-                ("LEONIDA_BACK_OWN_VIEW", "0"),
-                ("LEONIDA_INDIRECT_GATHER", "1"),
                 ("LEONIDA_CARD_REHASH_RUNS", "0"),
-                ("LEONIDA_WINDOW_UPLOAD", "1"),
                 ("LEONIDA_CARD_WINDOWS_MB", "4096"),
                 ("LEONIDA_TEXTURE_ROOM_PERCENT", "97"),
+                ("LEONIDA_TEXTURE_STAGE_MB", "512"),
             ])
         );
         assert!(plan.sources.values().all(|source| source == "config"));
         let json: serde_json::Value = serde_json::from_str(&plan.to_json().unwrap()).unwrap();
         assert!(json["gpu"].is_null());
-        assert_eq!(json["settings"]["LEONIDA_QUEUE2"], "3");
+        assert_eq!(json["settings"]["LEONIDA_CARD_WINDOWS_MB"], "4096");
     }
 
     #[test]
     fn environment_snapshot_preserves_empty_and_unicode_values() {
         let snapshot = snapshot_from([
-            ("leonida_queue2".into(), "".into()),
+            ("leonida_join_parts".into(), "".into()),
             ("LEONIDA_CAPTURE".into(), "C:/測定".into()),
             ("LEONIDA_PROFILE".into(), "base".into()),
             ("PATH".into(), "unrelated".into()),
@@ -1309,7 +1318,7 @@ mod tests {
         assert_eq!(
             snapshot,
             env(&[
-                ("LEONIDA_QUEUE2", ""),
+                ("LEONIDA_JOIN_PARTS", ""),
                 ("LEONIDA_CAPTURE", "C:/測定"),
                 ("LEONIDA_PROFILE", "base"),
             ])
@@ -1328,7 +1337,7 @@ mod tests {
             use std::os::windows::ffi::OsStringExt;
             std::ffi::OsString::from_wide(&[0xd800])
         };
-        assert!(snapshot_from([("LEONIDA_QUEUE2".into(), bad.clone())]).is_err());
+        assert!(snapshot_from([("LEONIDA_JOIN_PARTS".into(), bad.clone())]).is_err());
         assert!(snapshot_from([("LEONIDA_PROFILE".into(), bad.clone())]).is_err());
         // Unrelated variables and paths retain their OS-specific handling.
         assert!(
