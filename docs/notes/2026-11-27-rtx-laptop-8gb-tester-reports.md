@@ -90,8 +90,9 @@ profiles described above. Figures are for the last 121 s of play in each run.
   ([its note](2026-11-27-rtx4060ti-8gb-switch-tests.md)).
 - The tester said the `base` run was in the cell at the start of the prologue. Its median was
   33 ms, against 327 and 361 ms with `base` there on the older download. The second pair below
-  had `base` at 585 ms in the cell on the same build, so the 33 ms window was not cell play (a
-  guess: menus or a cutscene held at 30 fps). The tester saw decent textures in this run.
+  had `base` at 585 ms in the cell on the same build, so the 33 ms window was not cell play.
+  Asked afterwards, the tester said they were in a cutscene at the end of that run, and
+  cutscenes run near 30 fps. The tester saw decent textures in this run.
 - The form says black or missing parts in one run; a guess from the tester's words that this
   is the black title card of the frozen run.
 
@@ -109,16 +110,21 @@ prologue cell, in the tester's words. Figures are for the last 120 s and 124 s o
 - This run with the profile did not freeze, so the freeze in the first pair is once in two.
 - `base` on build 751 at 2560x1600 gave 585 ms in the cell. On the older download `base` gave
   361 and 327 ms there, and 588 and 578 ms with the switches off. The older script did not
-  report the screen size, so a different resolution may explain it; or build 751 is slower
-  here. A guess either way: nothing here separates the two.
+  report the screen size; asked afterwards, the tester said those runs were at 2560x1600 too,
+  so the screen size doesn't explain it.
+- The older download was in use by 2026-11-28 morning. That evening `main` took the gpu,
+  shader, hle and formats crates of VIctory-NVIDIA (pull request #128), so on build 751 the
+  eight `base` switches run on another renderer. The `nvidia-swap` profile holds the switches
+  that renderer's own launcher turns on; `base` alone on it has not been measured on any card.
+  A guess: `base` alone is slower on the new renderer here, and `nvidia-swap` is what it
+  needs. A pair with and without `nvidia-swap` in the cell would tell.
 - No crash report in either, no black or missing parts on the form. The tester felt no
   difference and saw a different picture with the profile.
 
 So `nvidia-8gb` has now been measured on four 8 GB NVIDIA cards and helped on one, the RTX 3060
 Ti 8 GB. It stays opt-in.
 
-Not measured: why `base` was slower in the cell on build 751 than on the older download; a
-run of the older download at 2560x1600 would tell.
+Not measured: `base` against `base` with `nvidia-swap` in the cell on build 751.
 
 RTX 4070 Laptop GPU 8 GB (7,948 MB), Core i7-13700H, driver 621.24, tester rushbcykab. Crash
 report, "just launch the game"; profiles and build not given. Asked afterwards, the tester said

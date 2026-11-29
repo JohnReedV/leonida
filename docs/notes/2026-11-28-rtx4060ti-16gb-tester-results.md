@@ -69,6 +69,9 @@ run didn't have.
 - 225 ms against 156 ms on build 635 at the boat. This run had only 127 s of play, so its
   window started almost at the start of play; the earlier one was the last 122 s of a longer
   run. The two windows may not be the same moment, so this doesn't show build 744 is slower.
+  Between the two builds `main` took VIctory-NVIDIA's renderer (pull request #128); the RTX
+  5070 Laptop in [its note](2026-11-27-rtx-laptop-8gb-tester-reports.md) was also slower with
+  `base` alone after it, in the same place at the same screen size.
 - No black or missing parts on the form.
 - The tester's words, not a report: their own build of the same version runs more smoothly
   than the launcher's. Turning off the launcher's "texture detail only when shown" made
