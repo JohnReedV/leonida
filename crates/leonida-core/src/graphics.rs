@@ -756,6 +756,7 @@ mod tests {
                 "proton-page-writes".into(),
                 "proton-uint-images".into(),
                 "proton-pipeline-wait".into(),
+                "proton-ambient-auto".into(),
             ]),
             ..Default::default()
         };
@@ -766,6 +767,8 @@ mod tests {
         assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
         assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "1");
         assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
+        assert_eq!(plan.settings["LEONIDA_AMBIENT_AUTO"], "1");
+        assert_eq!(plan.sources["LEONIDA_AMBIENT_AUTO"], "profile:proton-ambient-auto");
         assert!(plan.profiles.iter().any(|name| name == "nvidia-swap"));
         let overrides = env(&[
             ("LEONIDA_PIPELINE_WAIT_CAP_MS", "0"),
@@ -773,6 +776,7 @@ mod tests {
             ("LEONIDA_UINT_IMAGES", "0"),
             ("LEONIDA_CODE_TABLE_CHUNKS", "0"),
             ("LEONIDA_THIN", "0"),
+            ("LEONIDA_AMBIENT_AUTO", "0"),
         ]);
         let disabled = resolve(&settings, gpu(), &overrides, None).unwrap();
         for key in overrides.keys() {
@@ -809,6 +813,7 @@ mod tests {
             assert!(!plan.settings.contains_key("LEONIDA_THIN"));
             assert!(!plan.settings.contains_key("LEONIDA_READBACK_ORDER"));
             assert!(!plan.settings.contains_key("LEONIDA_CODE_TABLE_CHUNKS"));
+            assert!(!plan.settings.contains_key("LEONIDA_AMBIENT_AUTO"));
             let explicit = resolve(
                 &GraphicsSettings::default(),
                 adapter,
