@@ -338,26 +338,20 @@ fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
         // A graphics pipeline from the plain description has no state either;
         // it is refused, but only after its stages are translated.
         let compute = p.graphics.is_none() && p.shaders.iter().all(|s| s.stage == "compute");
-        if compute && compute_waits {
-            // Made here, or waited for while a worker makes it.
-            #[cfg(feature = "diagnostics")]
-            let started = Instant::now();
-            p.make();
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(
-                crate::copystat::C::PipelineWaitUs,
-                started.elapsed().as_micros() as u64,
-            );
-        } else {
-            wait(p, crate::frame::current());
-        }
+        wait(p, crate::frame::current(), compute && compute_waits);
     }
     p.made.get()?.as_ref()
 }
 
-/// Whether a dispatch waits for its compute pipeline until it is made, past
-/// the frame's budget ([`wait_budget`]) and the cap ([`wait_cap_ms`]); a draw
-/// still waits within them and is dropped while its pipeline is not there.
+/// What dispatches may wait for their compute pipelines with the compute wait
+/// on, per title frame over all threads, and per pipeline over all frames.
+/// Below the title's 30 s watchdog, with [`screen_budget`] beside it.
+const COMPUTE_BUDGET: Duration = Duration::from_secs(10);
+
+/// Whether a dispatch waits for its compute pipeline longer than a draw: up
+/// to [`COMPUTE_BUDGET`] instead of the frame's budget ([`wait_budget`]), and
+/// past the cap ([`wait_cap_ms`]); a draw still waits within them and is
+/// dropped while its pipeline is not there.
 ///
 /// A dropped draw is drawn again in the next frame. A dropped dispatch may
 /// not be: the title runs some compute passes once, when a scene changes,
@@ -368,15 +362,16 @@ fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
 /// 8d5f456f, from fxceless/victory-fork a42b627). The pipeline library has
 /// it on the next run.
 ///
-/// The risk is the title's 30 s GPU watchdog. The asking thread makes the
-/// pipeline itself unless a worker has begun it. With no earlier run to start
-/// pipelines early from ([`early`]), every compute pipeline first met in a
-/// frame is made one after another on the title's recording threads, not by
-/// the workers; after a driver or translator change the workers start the
-/// known ones early but still have to make them all. Made on the recording
-/// threads, the first world frame's pipelines took that frame past the
-/// watchdog (decision 0007, see the top of this file). So it stays off unless
-/// `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (upstream has it on).
+/// Upstream makes the pipeline on the asking thread with no limit. Here that
+/// tripped the title's 30 s GPU watchdog even with a full pipeline library:
+/// a frame as the world loads binds about 600 compute pipelines for the first
+/// time, and made one after another on a recording thread they took that
+/// frame past 30 s (RTX 3080, 11-29, as decision 0007 found for all
+/// pipelines, see the top of this file). So the workers make them, and the
+/// wait has a ceiling: such a frame may take up to 10 s longer, and
+/// a pipeline still not made after 10 s of waiting has its dispatches
+/// dropped as before. Off unless `LEONIDA_PIPELINE_COMPUTE_WAIT=1` (upstream
+/// has it on).
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -428,20 +423,39 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Which of the frame's budgets a wait for `p` is spent from: draws, passes
+/// over the screen, or dispatches with the compute wait on (`compute`).
+fn account(p: &Pending, compute: bool) -> usize {
+    if compute {
+        2
+    } else if p.screen && screens_first() {
+        1
+    } else {
+        0
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+fn wait(p: &Pending, frame: u64, compute: bool) {
+    let account = account(p, compute);
+    let screen = account == 1;
+    let (budget, cap) = match account {
+        2 => (COMPUTE_BUDGET, COMPUTE_BUDGET.as_millis() as u64),
+        1 => (screen_budget(), u64::MAX),
+        _ => (wait_budget(), wait_cap_ms()),
+    };
     if budget.is_zero() {
         return;
     }
-    if !screen && p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
+    if p.waited_ms.load(Ordering::Relaxed) >= cap {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now); of the passes over the screen and the
+    // dispatches too.
+    static SPENT: [Mutex<(u64, Duration)>; 3] =
+        [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[account];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -831,18 +845,30 @@ mod tests {
         assert!(parse_compute_wait(Some(OsStr::new("1"))));
     }
 
-    /// With the compute wait on, a compute pipeline a worker has taken but not
-    /// finished is made on the asking thread: its dispatch is not dropped
-    /// (VIctory-NVIDIA 923e38cc).
+    /// With the compute wait on, a dispatch waits from a budget of its own,
+    /// not the draws' half second.
     #[test]
-    fn a_pending_compute_pipeline_is_made_at_once_when_asked() {
+    fn compute_dispatches_wait_from_their_own_budget() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(account(&p, true), 2);
+        assert_eq!(account(&p, false), 0);
+    }
+
+    /// A compute pipeline a worker has taken but not finished is waited for,
+    /// not made on the asking thread (upstream, VIctory-NVIDIA 923e38cc, makes
+    /// it there), and only until it has had its 10 s.
+    #[test]
+    fn a_pending_compute_pipeline_past_its_wait_is_not_made_or_waited_for() {
         let mut p = Pending::new(Vec::new(), None);
         p.key = "pending-compute-pipeline-test".to_owned();
         p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.waited_ms.store(COMPUTE_BUDGET.as_millis() as u64, Ordering::Relaxed);
         let p = Arc::new(p);
 
+        let started = Instant::now();
         assert!(ready_as(&p, true).is_none());
-        assert!(matches!(p.made.get(), Some(None)));
+        assert!(started.elapsed() < COMPUTE_BUDGET / 2);
+        assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
     }
 
