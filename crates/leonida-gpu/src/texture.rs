@@ -869,7 +869,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+            resource: resource as usize,
+        });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -982,6 +987,35 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
+    /// The title's texture, for the check at submission that the host has
+    /// not written it since the list was recorded ([`host_written`]).
+    resource: usize,
+}
+
+/// Whether a prelude upload is checked again at submission for a host copy
+/// or resolve into the texture made after its list was recorded, and left
+/// out if there was one (`LEONIDA_PRELUDE_RECHECK=1`; off: not checked
+/// again, as before). Only with `LEONIDA_PRELUDE_UPLOADS=1`, and it matters
+/// when lists are recorded on several threads (`LEONIDA_THIN=1`): a list
+/// that samples a texture can be recorded just before the list whose copy
+/// writes it and be submitted after it. Its prelude then copied title
+/// memory, which the console's GPU copy filled and ours never did, over
+/// the host's contents, and nothing uploads a host-written texture again:
+/// a face drawn as coloured specks or blue with lines for a whole scene.
+///
+/// Ported from trustno1-coder/VIctory-NVIDIA 3f6ba011 (PR #33), where it is
+/// on unless switched off; here off by default and set by no profile, since
+/// runs on an RTX 3080 showed no gain (docs/notes/2026-11-29-prelude-recheck.md).
+fn prelude_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
+}
+
+/// Whether the prelude upload of `resource` is left out at submission: with
+/// `recheck` ([`prelude_recheck`]), when the host wrote the texture
+/// ([`host_wrote`]), which it may have done after the list was recorded.
+fn left_out_at_submission(recheck: bool, resource: usize) -> bool {
+    recheck && host_wrote(resource)
 }
 
 impl PreludeUpload {
@@ -997,6 +1031,34 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // A host copy into the texture (a bake's) was recorded after this
+        // list, on another recording thread: its title memory holds what it
+        // held before, often another texture's bytes, and copying it over
+        // the host's contents would leave them there for good.
+        // shortcut: host writes are marked when the copy is recorded, not
+        // when its list is submitted, so a list submitted before the copy
+        // loses its upload too. Its draws then sample the host copy as it
+        // was, never filled on a first upload, where the console's sample
+        // the texture as it was before the copy. Marking host writes at the
+        // copy list's submission would tell the two apart.
+        if left_out_at_submission(prelude_recheck(), self.resource) {
+            static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                // SAFETY: the host copy, which the list holds, is live.
+                let desc = unsafe { self.copy.texture.GetDesc() };
+                tracing::warn!(
+                    n,
+                    resource = format_args!("{:#x}", self.resource),
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    "prelude upload left out: the host wrote the texture after the list that \
+                     samples it was recorded"
+                );
+            }
+            return None;
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -2417,6 +2479,38 @@ mod prelude_upload_tests {
             }
             assert_eq!(shown[slot], picture, "slot {slot} shows picture {} instead of {picture}", shown[slot]);
         }
+    }
+
+    /// A list samples a texture and is recorded, a copy into it is made on
+    /// another thread, and the list is submitted after: with the recheck its
+    /// upload is left out, and the staging buffer's state is not claimed;
+    /// without it, as before, it is uploaded over the copy.
+    #[test]
+    fn a_texture_the_host_wrote_after_recording_is_left_out() {
+        use super::{HOST_WRITTEN, forget, left_out_at_submission};
+        // A key of our own that no texture has.
+        let resource = 0x7ff0_0000_1230usize;
+        let submit = |recheck: bool, uploaded: &AtomicBool, dirty: &AtomicBool| {
+            if left_out_at_submission(recheck, resource) {
+                None
+            } else {
+                claim_upload(uploaded, dirty)
+            }
+        };
+        let (uploaded, dirty) = (AtomicBool::new(false), AtomicBool::new(true));
+        assert!(!left_out_at_submission(true, resource));
+        HOST_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(resource);
+        assert_eq!(submit(true, &uploaded, &dirty), None);
+        assert!(!uploaded.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(submit(false, &uploaded, &dirty), Some(true));
+        // Released, and its memory given to another texture: uploaded again.
+        forget(resource);
+        dirty.store(true, Release);
+        assert_eq!(submit(true, &uploaded, &dirty), Some(false));
     }
 }
 
