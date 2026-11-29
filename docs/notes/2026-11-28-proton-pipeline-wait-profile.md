@@ -86,8 +86,60 @@ adapters receive only the non-NVIDIA members and remain unmeasured. All member p
 are also selectable individually. Setting a component's environment variable explicitly
 to zero overrides its enabled value, including the page guard and wait cap.
 
-No gameplay run was made for this consolidation, as requested. Earlier measurements in
-this note cover the wait-cap comparison, not this complete combination. Authored configuration
+The consolidation initially had configuration-only validation. The combined-preset
+gameplay check below now covers the full selection; the earlier measurements above
+remain the wait-cap comparison. Authored configuration
 tests check exact equivalence to the full individual-profile list on NVIDIA, non-NVIDIA
 and unknown adapters, every component's explicit override, unchanged automatic defaults,
 local catalog ordering and invalid preset names. Runtime implementation is unchanged.
+
+## DXVK adapter identification
+
+Combined-preset validation found DXVK reporting the RTX 5090 with AMD's PCI vendor ID
+while keeping the NVIDIA adapter name. That prevented both NVIDIA members from matching.
+The graphics adapter bridge now recognizes this specific hidden-NVIDIA description before
+resolving profiles. Other vendor IDs and AMD-named adapters keep their normal classification.
+A regression compares the full preset under the real and hidden IDs and checks unrelated
+adapter names. Runtime startup then confirmed selection of every intended preset member.
+
+## Combined-preset gameplay validation
+
+On 2026-11-28 (local date), the same RTX 5090 system and patched Proton runtime described
+above ran commit `4703716` with only `proton` selected. Component environment overrides
+were omitted and saved graphics settings were ignored, so runtime startup confirmed all
+preset members. Each run reset the same initial save. Diagnostics, silent audio, offline
+execution and the private display matched the earlier runs. The integer-image path's
+translation cache was warmed before play: 25,760 translated, 225 unsupported.
+
+| Configuration | 400-frame sample seconds | FPS | Median recorded pipeline wait |
+|---|---:|---:|---:|
+| Earlier individual selection, two completed runs | 54.862 / 55.917 | 7.29 / 7.15 | 0.0 ms |
+| Combined preset, reused native cache and quiet host | 56.367 | 7.10 | 0.0 ms |
+
+All samples are the stationary first room, world-relative frames 600 through 1000.
+The quiet repeat had no concurrent build, separate shader warm-up or other test run.
+A read-only workspace Git scan was found using about one CPU core during investigation;
+matching scans were temporarily paused during the repeat and resumed afterward.
+The earlier combined run was excluded from performance results because its background
+workload was not controlled. Its captures are used only for visual and input validation.
+The earlier references were reused,
+not rerun under the quiet-host controls. The 7.10 FPS result is 0.8-2.7% below those references;
+it supports retained first-room performance, not a universal no-regression guarantee.
+
+The quiet sample retained seven pending pipelines, 340-350 dropped draws and 4,885-5,051
+recorded draws per frame. Both combined runs had the same seven compiler-worker stack
+overflows as the earlier references. Neither produced new/changed crash or dump files,
+panics or device-loss reports. The initial run lasted about 10 minutes 51 seconds and
+continued through world+1500; the quiet run lasted about 8 minutes 18 seconds through
+world+1000. Both were stopped by the controller after their completed captures.
+
+Stationary captures retain the character, window and room surfaces seen in the earlier
+reference; no new washout or gross missing geometry was observed. Existing dark/missing
+surfaces remain. After the initial combined run's stationary sample, scripted movement
+changed the character's position and camera input rotated the view, verified in captures.
+This is observed gameplay, not a loading-screen or draw-count-only pass. It does not cover
+the open world, long sessions, other GPUs, or stock Proton. All owned test processes and
+temporary audio sinks were removed. No component was disabled to obtain the quiet result.
+
+All 26 graphics configuration tests pass, including hidden-NVIDIA selection; core strict
+Clippy, the Windows diagnostics build, and the repository asset-policy check also pass.

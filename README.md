@@ -246,8 +246,10 @@ The preset itself remains opt-in. It includes the component tradeoffs: the page-
 can cost throughput, the wait cap can miss draws from slow pipelines, and NVIDIA tuning can
 change rendering. Other vendors and unknown adapters skip both NVIDIA profiles and have not
 been playtested. The integer-image correction has authored validation but has not been shown
-to fix the remaining visible artifacts. This combined preset has not been gameplay-tested;
-earlier component measurements are not a performance or stability result for the combination.
+to fix the remaining visible artifacts. On the tested RTX 5090/Proton runtime, the complete preset reached input-responsive gameplay
+and measured 7.10 FPS in the first room, versus earlier individual selections at 7.15-7.29 FPS.
+The repeat reused native caches and paused competing workspace scans; existing rendering
+defects remain. This does not establish performance or stability on other configurations.
 
 It does not install or change Proton/vkd3d DLLs, resurrect removed shader paths, enable frame
 generation, or enable closed experiments. Remove `proton` to return to the usual defaults;
