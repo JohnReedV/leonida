@@ -28,6 +28,7 @@ captures. Logs and images remain private and outside the repository.
 |---|---:|---:|---:|---:|
 | Initial control | Off | 109.019 | 3.67 | 500.1 ms |
 | Initial candidate | 5000 ms | 54.862 | 7.29 | 0.0 ms |
+| Packaged-profile repeat | 5000 ms | 55.917 | 7.15 | 0.0 ms |
 
 Both runs retain seven pending pipelines. The control drops 338-352 draws per recorded frame
 without a pipeline, versus 336-353 for the candidate. Both report the same seven compiler
@@ -42,6 +43,13 @@ Add `proton-pipeline-wait` to the existing `[graphics].profiles` list in `leonid
 other selected profiles, then launch normally. Remove it to restore the default unlimited
 per-pipeline wait. An explicit `LEONIDA_PIPELINE_WAIT_CAP_MS=0` also overrides the profile.
 
-The catalog regression checks that the setting is absent from automatic defaults, combines
-with the code-table profile, and respects an explicit zero override. Packaged-profile repeat
-validation is in progress; results will be added before submission.
+The packaged-profile repeat uses commit `891dc70`, selects the profile through the catalog
+without an environment override, resets the save, and reuses the first run's caches. It again
+reaches the same room with seven pending pipelines and no recurring pipeline wait.
+
+All 22 graphics-settings tests pass, including the new regression for opt-in selection,
+composition with the code-table profile and an explicit zero override. The complete Linux
+core suite has 57 passes and one existing settings-file lock assertion failure, reproduced
+on the unchanged baseline settings code. The Windows diagnostics executable builds and
+the asset-policy check passes. Neither initial run creates or changes a crash report or
+reports device loss.
