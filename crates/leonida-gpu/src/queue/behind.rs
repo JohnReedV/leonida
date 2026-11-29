@@ -135,6 +135,9 @@ struct State<W> {
     /// what is behind a wait may have been written only before the wait was
     /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
+    /// Entries numbered below this go past waits that are not met, as those
+    /// before a present do ([`Lane::force`]).
+    force_before: u64,
 }
 
 impl<W> State<W> {
@@ -171,6 +174,7 @@ impl<W: Work> Lane<W> {
                 presents: 0,
                 runs: 0,
                 floors: Vec::new(),
+                force_before: 0,
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
@@ -223,6 +227,16 @@ impl<W: Work> Lane<W> {
         if state.items.is_empty() {
             return;
         }
+        state.asked += 1;
+        drop(state);
+        self.work.notify_one();
+    }
+
+    /// Has what is in the line now go as if a present stood behind it, met
+    /// or not ([`super::forces`]); what comes in after stands at its waits.
+    pub(super) fn force(&self) {
+        let mut state = self.lock();
+        state.force_before = state.force_before.max(state.next);
         state.asked += 1;
         drop(state);
         self.work.notify_one();
@@ -337,15 +351,17 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
+                // Nothing is free to run. With a present in the line, or a
+                // force behind the oldest ([`Lane::force`]), the oldest goes
+                // on regardless: a wait is not kept across frames
+                // (`super::present`). (Not while there is work whose parts
+                // are not known: it may be what is waited for.)
                 if folded {
                     return false;
                 }
                 let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                let present = state.items.iter().any(|e| e.number < limit && e.what.shows());
+                if !super::forces() || !(present || first < state.force_before) {
                     return false;
                 }
                 (first, true)
@@ -824,6 +840,12 @@ pub(super) fn no_drain_here() {
     OURS.set(true);
 }
 
+/// A thread of the title's blocked on a fence cannot present: what is in
+/// the line now goes as a present behind it would have it ([`Lane::force`]).
+pub(super) fn force() {
+    LANE.force();
+}
+
 /// Before something that has to see the submissions made so far sent: they
 /// are, as far as they are free to run. Not on our own thread, which is
 /// inside one of them.
@@ -1200,6 +1222,36 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["draw", "held", "present", "next frame"]);
         assert_eq!(FORCED_HERE.get(), 1);
         // The second wait is met by a signal of the CPU.
+        crate::fence::set(f as This, 10);
+        look(&lane);
+        assert_eq!(log.lock().unwrap().last().unwrap(), "held again");
+        assert_eq!(FORCED_HERE.get(), 1);
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    /// A thread blocked on a fence cannot present: a force has what is in
+    /// the line go as a present behind it would, met or not, and leaves what
+    /// comes in after it to its waits.
+    #[test]
+    #[ignore = "shifts timing so the watch tests fail more often; run with --ignored"]
+    fn a_force_goes_behind_what_is_in_the_line_as_a_present_would() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        lane.push(2, [T::Wait(f, 9), run("held")]);
+        lane.push(1, [run("draw")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["draw"], "the wait holds its queue");
+        lane.force();
+        lane.push(2, [T::Wait(f, 10), run("held again")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["draw", "held"], "no present in the line");
+        assert_eq!(FORCED_HERE.get(), 1);
+        // What came after the force stands at its wait until it is met.
+        look(&lane);
+        assert_eq!(log.lock().unwrap().len(), 2);
         crate::fence::set(f as This, 10);
         look(&lane);
         assert_eq!(log.lock().unwrap().last().unwrap(), "held again");
