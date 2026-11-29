@@ -215,7 +215,7 @@ To change a setting, add a `[graphics]` section to your `leonida.toml`; the exam
 ```toml
 [graphics]
 async_submit = false
-queue2 = 0
+indirect_window = false
 ```
 
 Only the options you write change. To disable automatic profiles, use `profiles = ["none"]` (or `profiles = []`)
@@ -238,7 +238,7 @@ current Proton opt-ins below; individual profiles and explicit setting overrides
 | `proton-page-writes` | Exclude overlapping physical-page writes (`LEONIDA_PAGE_WINDOW_LOCK=1`, #135) | All |
 | `proton-uint-images` | Preserve integer volume bits (`LEONIDA_UINT_IMAGES=1`, #120) | All |
 | `proton-pipeline-wait` | Stop repeated waits after 5000 ms per unfinished pipeline | All |
-| `readback-order` | Retain the legacy `LEONIDA_READBACK_ORDER=1` selection; current renderer no longer reads it | All |
+| `readback-order` | Sets nothing: the current renderer does not read the `LEONIDA_READBACK_ORDER=1` it used to set; kept so configs that name it still load | All |
 | `nvidia-code-tables` | Bounded shader code tables | NVIDIA only |
 | `nvidia-swap` | NVIDIA renderer tuning | NVIDIA only |
 
@@ -389,7 +389,7 @@ launcher (or `LEONIDA_MFG_UNLOCKER=0`), and start again. The mod writes its own 
 `leonida.exe`. Details: [the note](docs/notes/2026-11-27-frame-generation.md#mfg-unlocker-someone-elses-mod).
 
 Environment overrides take precedence over TOML settings, which take precedence over profiles. For example,
-an explicit `LEONIDA_QUEUE2=0` still wins. `LEONIDA_PROFILE` overrides the profile list, except the existing
+an explicit `LEONIDA_INDIRECT_WINDOW=0` still wins. `LEONIDA_PROFILE` overrides the profile list, except the existing
 diagnostics value `1`, which enables the CPU sampler and leaves graphics selection to the config. Run
 `leonida config --graphics` to see the selected adapter, profiles, effective values and their sources as JSON;
 it needs no game files. The scripts use this same result and leave your environment overrides intact.

@@ -77,8 +77,8 @@ mod tests {
             let config = Config::load().unwrap();
             initialize(&config).unwrap();
             assert_eq!(std::env::var("LEONIDA_ASYNC_SUBMIT").unwrap(), "0");
-            assert_eq!(std::env::var("LEONIDA_QUEUE2").unwrap(), "2");
-            assert_eq!(std::env::var("LEONIDA_INDIRECT_GATHER").unwrap(), "1");
+            assert_eq!(std::env::var("LEONIDA_INDIRECT_WINDOW").unwrap(), "2");
+            assert_eq!(std::env::var("LEONIDA_CARD_REHASH_RUNS").unwrap(), "1");
             assert_eq!(std::env::var("LEONIDA_JOIN_PARTS").unwrap(), "");
             assert!(std::env::var_os("LEONIDA_CARD_WINDOWS_MB").is_none());
             eprintln!("graphics startup: config, profile and explicit overrides applied");
@@ -87,7 +87,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("settings.toml");
-        std::fs::write(&config, "[graphics]\nasync_submit = false\nqueue2 = 3\n").unwrap();
+        std::fs::write(
+            &config,
+            "[graphics]\nasync_submit = false\nindirect_window = false\n",
+        )
+        .unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         for (key, _) in std::env::vars_os() {
             if key
@@ -108,7 +112,7 @@ mod tests {
             // Not the player's own settings file.
             .env("LEONIDA_SAVED_SETTINGS", "0")
             .env("LEONIDA_CONFIG", config)
-            .env("LEONIDA_QUEUE2", "2")
+            .env("LEONIDA_INDIRECT_WINDOW", "2")
             .env("LEONIDA_JOIN_PARTS", "")
             .current_dir(dir.path())
             .output()

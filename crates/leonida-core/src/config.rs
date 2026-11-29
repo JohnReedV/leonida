@@ -332,7 +332,8 @@ mod tests {
 
     #[test]
     fn game_dir_save_preserves_graphics_and_comments() {
-        let graphics = "[graphics]\n# Keep the user's choice.\nprofiles = ['none']\nqueue2 = 2\n";
+        let graphics =
+            "[graphics]\n# Keep the user's choice.\nprofiles = ['none']\ncard_windows_mb = 2\n";
         for text in [
             format!("[paths]\ngame_dir = 'old'\n\n{graphics}"),
             format!("{graphics}\n[paths]\ngame_dir = 'old'\n"),
@@ -342,7 +343,7 @@ mod tests {
             assert!(new.contains(graphics));
             let parsed: FileConfig = toml::from_str(&new).unwrap();
             assert_eq!(parsed.paths.game_dir, Some(PathBuf::from("new")));
-            assert_eq!(parsed.graphics.queue2, Some(2));
+            assert_eq!(parsed.graphics.card_windows_mb, Some(2));
             assert_eq!(parsed.graphics.profiles, Some(vec!["none".into()]));
             parsed.graphics.validate().unwrap();
         }
