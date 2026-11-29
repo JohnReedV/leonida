@@ -222,6 +222,27 @@ Only the options you write change. To disable automatic profiles, use `profiles 
 in that section. Other settings you explicitly write still apply. To choose profiles yourself, use a list such
 as `profiles = ["base", "my-test"]`; named profiles include the base settings and apply in catalog order.
 
+For Wine/Proton, select the compatibility preset:
+
+```toml
+[graphics]
+profiles = ["proton"]
+```
+
+If `[graphics]` already exists, edit its `profiles` line and keep any other profiles you want.
+Launch with `scripts/run-gta6-linux.sh` as described above. `proton` combines `readback-order`
+with `nvidia-code-tables` on NVIDIA adapters. On AMD, Intel or an unidentified adapter it selects
+only `readback-order`; those configurations have not been playtested. The preset is opt-in and
+uses the same switches as the individual profiles, which remain available for troubleshooting.
+Explicit settings still override the preset. It does not install or change Proton or vkd3d DLLs.
+
+The broader `nvidia-swap` tuning and the pipeline-wait workaround below remain separate opt-ins.
+For example, an existing NVIDIA setup can use
+`profiles = ["proton", "nvidia-swap", "proton-pipeline-wait"]` to select all three deliberately.
+The earlier gameplay measurements used those settings plus other explicit test settings and a
+locally patched runtime; they are not measurements of the compatibility preset alone. Existing
+rendering defects remain. See the [configuration and limits](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
+
 For the optional NVIDIA shader compatibility fix, select `nvidia-code-tables`:
 
 ```toml

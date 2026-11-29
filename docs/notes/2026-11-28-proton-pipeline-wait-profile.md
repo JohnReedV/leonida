@@ -53,3 +53,20 @@ core suite has 57 passes and one existing settings-file lock assertion failure, 
 on the unchanged baseline settings code. The Windows diagnostics executable builds and
 the asset-policy check passes. Neither initial run creates or changes a crash report or
 reports device loss.
+
+## Unified Proton compatibility preset
+
+`profiles = ["proton"]` selects `readback-order` and, only when the detected adapter is NVIDIA,
+`nvidia-code-tables`. Catalog entries declare membership through `presets`; selection retains
+catalog order and applies each entry once. Preset membership respects the entry's adapter
+matcher. Directly naming an individual profile still bypasses that matcher, preserving the
+existing diagnostic override. Local catalog entries can join a preset; environment, saved
+settings and TOML overrides keep their existing precedence.
+
+The preset remains opt-in. `nvidia-swap` and `proton-pipeline-wait` stay separate because they
+contain rendering tradeoffs. No runtime DLLs are installed or changed. The preceding game
+runs exercised the two compatibility switches together, alongside the other settings stated
+above; they do not measure the preset alone or establish support on another vendor's card.
+This packaging change was checked with configuration regressions, without another gameplay
+run, as requested. The tests cover equivalence to the individual NVIDIA profiles, other and
+unknown vendors, explicit overrides, local catalog order and invalid preset names.
