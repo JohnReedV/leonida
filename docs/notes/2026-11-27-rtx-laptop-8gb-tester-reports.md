@@ -88,16 +88,37 @@ profiles described above. Figures are for the last 121 s of play in each run.
   nothing about the profile's frame time. The freeze may or may not come from the profile:
   one run, and the RTX 4060 Ti 8 GB froze once with `base` alone
   ([its note](2026-11-27-rtx4060ti-8gb-switch-tests.md)).
-- The `base` run was in the cell at the start of the prologue, the place of runs 2 to 5. Its
-  median was 33 ms, against 327 and 361 ms with `base` there on the older download. The
-  switches are the same, so the difference is the build or the moment the window caught. A
-  guess: build 751 is much faster here; one run, so a second `base` run in the cell would
-  tell. The tester saw decent textures in this run.
+- The tester said the `base` run was in the cell at the start of the prologue. Its median was
+  33 ms, against 327 and 361 ms with `base` there on the older download. The second pair below
+  had `base` at 585 ms in the cell on the same build, so the 33 ms window was not cell play (a
+  guess: menus or a cutscene held at 30 fps). The tester saw decent textures in this run.
 - The form says black or missing parts in one run; a guess from the tester's words that this
   is the black title card of the frozen run.
 
-Not measured: `nvidia-8gb` on this card. A pair in the other order, both reaching the cell,
-would be the next try.
+A second launcher pair, same tester, build and settings, 2026-11-29, the warm-up done earlier
+with the same executable. The launcher put `base` first this time. Both runs ended in the
+prologue cell, in the tester's words. Figures are for the last 120 s and 124 s of play.
+
+| Run | fps | Median | 99 % under | Longest | Over 50 ms | Draws | Last minute | Played | End |
+|---|---|---|---|---|---|---|---|---|---|
+| `base` | 1.7 | 585 ms | 696 ms | 751 ms | 202 | 4,370 | 1.7 fps, 568 ms | 210 s of 395 s | closed normally |
+| `base` and `nvidia-8gb` | 1.5 | 559 ms | 2,178 ms | 4,523 ms | 191 | 5,228 | 1.8 fps, 550 ms | 213 s of 271 s | closed normally |
+
+- No gain from `nvidia-8gb`: 585 against 559 ms, within the 10 to 34 ms the earlier runs in the
+  cell varied by. Its long frames were worse (99 % under 2,178 ms against 696 ms), one pair.
+- This run with the profile did not freeze, so the freeze in the first pair is once in two.
+- `base` on build 751 at 2560x1600 gave 585 ms in the cell. On the older download `base` gave
+  361 and 327 ms there, and 588 and 578 ms with the switches off. The older script did not
+  report the screen size, so a different resolution may explain it; or build 751 is slower
+  here. A guess either way: nothing here separates the two.
+- No crash report in either, no black or missing parts on the form. The tester felt no
+  difference and saw a different picture with the profile.
+
+So `nvidia-8gb` has now been measured on four 8 GB NVIDIA cards and helped on one, the RTX 3060
+Ti 8 GB. It stays opt-in.
+
+Not measured: why `base` was slower in the cell on build 751 than on the older download; a
+run of the older download at 2560x1600 would tell.
 
 RTX 4070 Laptop GPU 8 GB (7,948 MB), Core i7-13700H, driver 621.24, tester rushbcykab. Crash
 report, "just launch the game"; profiles and build not given. Asked afterwards, the tester said
