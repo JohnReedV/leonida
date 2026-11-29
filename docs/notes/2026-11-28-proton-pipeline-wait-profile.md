@@ -40,7 +40,7 @@ missing surfaces remain. This is not a claim of correct rendering or smooth game
 ## Use and checks
 
 Add `proton-pipeline-wait` to the existing `[graphics].profiles` list in `leonida.toml`, keeping
-other selected profiles, then launch normally. Remove it to restore the default unlimited
+other selected profiles, then launch normally. Remove it (and `proton`, if selected) to restore the default unlimited
 per-pipeline wait. An explicit `LEONIDA_PIPELINE_WAIT_CAP_MS=0` also overrides the profile.
 
 The packaged-profile repeat uses commit `891dc70`, selects the profile through the catalog
@@ -54,19 +54,40 @@ on the unchanged baseline settings code. The Windows diagnostics executable buil
 the asset-policy check passes. Neither initial run creates or changes a crash report or
 reports device loss.
 
-## Unified Proton compatibility preset
+## Unified Proton preset
 
-`profiles = ["proton"]` selects `readback-order` and, only when the detected adapter is NVIDIA,
-`nvidia-code-tables`. Catalog entries declare membership through `presets`; selection retains
-catalog order and applies each entry once. Preset membership respects the entry's adapter
-matcher. Directly naming an individual profile still bypasses that matcher, preserving the
-existing diagnostic override. Local catalog entries can join a preset; environment, saved
-settings and TOML overrides keep their existing precedence.
+`profiles = ["proton"]` selects all current active opt-ins from this Proton work, including
+#135 and #120. It remains an explicit choice; ordinary automatic defaults are unchanged.
+Catalog entries declare membership through `presets`. Selection retains catalog order,
+applies each entry once, and respects its adapter matcher. Explicitly naming an individual
+profile still bypasses that matcher for troubleshooting. Environment, saved settings and
+TOML overrides keep their existing precedence; local catalog entries can join the preset.
 
-The preset remains opt-in. `nvidia-swap` and `proton-pipeline-wait` stay separate because they
-contain rendering tradeoffs. No runtime DLLs are installed or changed. The preceding game
-runs exercised the two compatibility switches together, alongside the other settings stated
-above; they do not measure the preset alone or establish support on another vendor's card.
-This packaging change was checked with configuration regressions, without another gameplay
-run, as requested. The tests cover equivalence to the individual NVIDIA profiles, other and
-unknown vendors, explicit overrides, local catalog order and invalid preset names.
+| Work | Preset behavior |
+|---|---|
+| #135 overlapping physical-page writes | `proton-page-writes`: `LEONIDA_PAGE_WINDOW_LOCK=1` |
+| #120 integer volume correction | `proton-uint-images`: `LEONIDA_UINT_IMAGES=1` |
+| #137 bounded code tables | `nvidia-code-tables`: `LEONIDA_CODE_TABLE_CHUNKS=1`, NVIDIA only |
+| #142 cumulative pipeline waits | `proton-pipeline-wait`: `LEONIDA_PIPELINE_WAIT_CAP_MS=5000` |
+| Existing NVIDIA tuning | `nvidia-swap`, NVIDIA only; original individual selection still works |
+| #68/#78 legacy readback ordering | `readback-order` retained for compatibility; the current renderer has no reader for its switch |
+
+The old `LEONIDA_WAVE64_GROUPS`, `LEONIDA_HEAP_READINESS` and
+`LEONIDA_DSTORAGE_PERSISTENT_VIEW` paths have no consumers in the current source either.
+Adding their old environment variables would not restore them. Unconditional fixes need
+no profile setting. Closed loop/masked-buffer experiments (#138/#141), diagnostics,
+frame generation and private vkd3d patches are not incorporated. DLL selection remains
+with the existing Linux launcher and its `--vkd3d-dir` argument.
+
+The preset includes the components' tradeoffs. The overlap guard can reduce throughput;
+the integer-image correction has not resolved the visible artifacts; the wait cap can
+miss slow-pipeline draws; NVIDIA tuning can change rendering. AMD, Intel and unidentified
+adapters receive only the non-NVIDIA members and remain unmeasured. All member profiles
+are also selectable individually. Setting a component's environment variable explicitly
+to zero overrides its enabled value, including the page guard and wait cap.
+
+No gameplay run was made for this consolidation, as requested. Earlier measurements in
+this note cover the wait-cap comparison, not this complete combination. Authored configuration
+tests check exact equivalence to the full individual-profile list on NVIDIA, non-NVIDIA
+and unknown adapters, every component's explicit override, unchanged automatic defaults,
+local catalog ordering and invalid preset names. Runtime implementation is unchanged.

@@ -230,18 +230,29 @@ profiles = ["proton"]
 ```
 
 If `[graphics]` already exists, edit its `profiles` line and keep any other profiles you want.
-Launch with `scripts/run-gta6-linux.sh` as described above. `proton` combines `readback-order`
-with `nvidia-code-tables` on NVIDIA adapters. On AMD, Intel or an unidentified adapter it selects
-only `readback-order`; those configurations have not been playtested. The preset is opt-in and
-uses the same switches as the individual profiles, which remain available for troubleshooting.
-Explicit settings still override the preset. It does not install or change Proton or vkd3d DLLs.
+Launch with `scripts/run-gta6-linux.sh` as described above. This one preset selects all the
+current Proton opt-ins below; individual profiles and explicit setting overrides remain available.
 
-The broader `nvidia-swap` tuning and the pipeline-wait workaround below remain separate opt-ins.
-For example, an existing NVIDIA setup can use
-`profiles = ["proton", "nvidia-swap", "proton-pipeline-wait"]` to select all three deliberately.
-The earlier gameplay measurements used those settings plus other explicit test settings and a
-locally patched runtime; they are not measurements of the compatibility preset alone. Existing
-rendering defects remain. See the [configuration and limits](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
+| Included profile | Setting or behavior | Adapters |
+|---|---|---|
+| `proton-page-writes` | Exclude overlapping physical-page writes (`LEONIDA_PAGE_WINDOW_LOCK=1`, #135) | All |
+| `proton-uint-images` | Preserve integer volume bits (`LEONIDA_UINT_IMAGES=1`, #120) | All |
+| `proton-pipeline-wait` | Stop repeated waits after 5000 ms per unfinished pipeline | All |
+| `readback-order` | Retain the legacy `LEONIDA_READBACK_ORDER=1` selection; current renderer no longer reads it | All |
+| `nvidia-code-tables` | Bounded shader code tables | NVIDIA only |
+| `nvidia-swap` | NVIDIA renderer tuning | NVIDIA only |
+
+The preset itself remains opt-in. It includes the component tradeoffs: the page-write guard
+can cost throughput, the wait cap can miss draws from slow pipelines, and NVIDIA tuning can
+change rendering. Other vendors and unknown adapters skip both NVIDIA profiles and have not
+been playtested. The integer-image correction has authored validation but has not been shown
+to fix the remaining visible artifacts. This combined preset has not been gameplay-tested;
+earlier component measurements are not a performance or stability result for the combination.
+
+It does not install or change Proton/vkd3d DLLs, resurrect removed shader paths, enable frame
+generation, or enable closed experiments. Remove `proton` to return to the usual defaults;
+select the individual profiles above for a smaller set. See the
+[complete inventory and validation limits](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
 
 For the optional NVIDIA shader compatibility fix, select `nvidia-code-tables`:
 
@@ -257,14 +268,16 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
-For the optional Proton pipeline-wait workaround, add `proton-pipeline-wait` to your existing
+The `proton` preset already includes the pipeline-wait workaround. To select it alone, add
+`proton-pipeline-wait` to your existing
 `profiles` list and launch normally. It limits repeated waits for one unfinished pipeline to
 five seconds in total. Compilation continues, completed pipelines are used normally, and
-screen passes keep their longer wait budget. Remove the profile to restore unlimited waits.
+screen passes keep their longer wait budget. To restore unlimited waits while keeping `proton`,
+set `LEONIDA_PIPELINE_WAIT_CAP_MS=0`; otherwise remove every profile selecting the cap.
 
 This can help when compiler workers are stuck and every frame waits for the same pipelines.
 It does not fix those pipelines or their missing output. A legitimately slow pipeline can
-miss draws after its allowance is used, so this remains opt-in. See the
+miss draws after its allowance is used; selecting `proton` also opts into that tradeoff. See the
 [gameplay measurements and tested runtime](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
 
 #### VIctory-NVIDIA's settings (`nvidia-swap`, NVIDIA cards, off by default)

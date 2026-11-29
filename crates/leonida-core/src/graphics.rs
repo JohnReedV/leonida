@@ -693,22 +693,44 @@ mod tests {
     }
 
     #[test]
-    fn proton_preset_matches_the_existing_correctness_profiles_on_nvidia() {
+    fn proton_preset_matches_all_individual_profiles_on_nvidia() {
         let settings = GraphicsSettings {
             profiles: Some(vec!["PrOtOn".into()]),
             ..Default::default()
         };
         let plan = resolve(&settings, gpu(), &env(&[]), None).unwrap();
         let individual = GraphicsSettings {
-            profiles: Some(vec!["nvidia-code-tables".into(), "readback-order".into()]),
+            profiles: Some(vec![
+                "nvidia-code-tables".into(),
+                "readback-order".into(),
+                "nvidia-swap".into(),
+                "proton-page-writes".into(),
+                "proton-uint-images".into(),
+                "proton-pipeline-wait".into(),
+            ]),
             ..Default::default()
         };
         let expected = resolve(&individual, gpu(), &env(&[]), None).unwrap();
         assert_eq!(plan.settings, expected.settings);
         assert_eq!(plan.profiles, expected.profiles);
         assert_eq!(plan.sources, expected.sources);
-        assert!(!plan.settings.contains_key("LEONIDA_PIPELINE_WAIT_CAP_MS"));
-        assert!(!plan.profiles.iter().any(|name| name == "nvidia-swap"));
+        assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
+        assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "1");
+        assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
+        assert!(plan.profiles.iter().any(|name| name == "nvidia-swap"));
+        let overrides = env(&[
+            ("LEONIDA_PIPELINE_WAIT_CAP_MS", "0"),
+            ("LEONIDA_PAGE_WINDOW_LOCK", "0"),
+            ("LEONIDA_UINT_IMAGES", "0"),
+            ("LEONIDA_CODE_TABLE_CHUNKS", "0"),
+            ("LEONIDA_READBACK_ORDER", "0"),
+            ("LEONIDA_THIN", "0"),
+        ]);
+        let disabled = resolve(&settings, gpu(), &overrides, None).unwrap();
+        for key in overrides.keys() {
+            assert_eq!(disabled.settings[key], "0");
+            assert_eq!(disabled.sources[key], "environment");
+        }
     }
 
     #[test]
@@ -726,7 +748,17 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(plan.profiles, ["base", "readback-order"]);
+            assert_eq!(
+                plan.profiles,
+                [
+                    "base", "proton-page-writes", "proton-uint-images",
+                    "proton-pipeline-wait", "readback-order",
+                ]
+            );
+            assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "1");
+            assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
+            assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
+            assert!(!plan.settings.contains_key("LEONIDA_THIN"));
             assert_eq!(plan.settings["LEONIDA_READBACK_ORDER"], "1");
             assert!(!plan.settings.contains_key("LEONIDA_CODE_TABLE_CHUNKS"));
             let explicit = resolve(
