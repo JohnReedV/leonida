@@ -20,6 +20,21 @@ pub struct Adapter {
     pub vram_mb: u64,
 }
 
+impl Adapter {
+    /// DXVK can hide NVIDIA's PCI ID behind AMD's while preserving the adapter name.
+    /// Keep profile matching on the named hardware in that specific case.
+    pub fn from_dxgi(name: String, vendor_id: u32, vram_mb: u64) -> Self {
+        let vendor = match vendor_id {
+            0x1002 if name.to_ascii_lowercase().starts_with("nvidia ") => "nvidia",
+            0x10de => "nvidia",
+            0x1002 => "amd",
+            0x8086 => "intel",
+            _ => "other",
+        };
+        Self { name, vendor: vendor.into(), vram_mb }
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicsSettings {
@@ -689,6 +704,28 @@ mod tests {
             let overridden = resolve(&settings, gpu(), &env(&[(key, "0")]), None).unwrap();
             assert_eq!(overridden.settings[key], "0");
             assert_eq!(overridden.sources[key], "environment");
+        }
+    }
+
+    #[test]
+    fn dxvk_hidden_nvidia_selects_the_same_proton_profiles() {
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["proton".into()]),
+            ..Default::default()
+        };
+        let hidden = Adapter::from_dxgi("NVIDIA GeForce RTX 5090".into(), 0x1002, 32768);
+        let actual = resolve(&settings, Some(hidden), &env(&[]), None).unwrap();
+        let expected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(actual.profiles, expected.profiles);
+        assert_eq!(actual.settings, expected.settings);
+        for (name, id, vendor) in [
+            ("AMD Radeon RX 7900", 0x1002, "amd"),
+            ("AMD test NVIDIA", 0x1002, "amd"),
+            ("Intel Arc", 0x8086, "intel"),
+            ("NVIDIA test", 0xffff, "other"),
+            ("GeForce", 0x10de, "nvidia"),
+        ] {
+            assert_eq!(Adapter::from_dxgi(name.into(), id, 8192).vendor, vendor);
         }
     }
 

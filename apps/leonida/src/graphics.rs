@@ -7,17 +7,11 @@ use leonida_core::graphics::{Adapter, Plan};
 pub fn plan(config: &Config) -> Result<Plan> {
     let environment = leonida_core::graphics::snapshot_environment()?;
     let gpu = match leonida_hle::modules::d3d12x::graphics_adapter() {
-        Ok(adapter) => Some(Adapter {
-            name: adapter.name,
-            vendor: match adapter.vendor_id {
-                0x10de => "nvidia",
-                0x1002 => "amd",
-                0x8086 => "intel",
-                _ => "other",
-            }
-            .into(),
-            vram_mb: adapter.vram_mb,
-        }),
+        Ok(adapter) => Some(Adapter::from_dxgi(
+            adapter.name,
+            adapter.vendor_id,
+            adapter.vram_mb,
+        )),
         Err(error) => {
             eprintln!("graphics adapter unavailable ({error}); matching only general profiles");
             None
