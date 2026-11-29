@@ -45,6 +45,32 @@ as run 2.
   profile, `profiles = ["nvidia-8gb"]` in `leonida.toml` included. So a second run with the
   switches off and that line added would be the same settings as this one.
 
+Two more runs from the same tester, 2026-11-29: same laptop, driver and download, shader
+warm-up done, the speed switches on, the same cell (asked for; the reports' fields again say
+only "Y"). Run 5 was meant to add `nvidia-8gb`, but its report lists only the eight `base`
+switches. The report lists every switch the run used, profiles included
+(`scripts/measure-gta6.ps1` takes them from the resolved settings), so the profile did not
+apply: both runs are `base`. A guess at why: a download older than the profile, or the line not
+saved.
+
+| Run | Span | Frames | fps | Median frame | Longest frame |
+|---|---|---|---|---|---|
+| 4 | last minute before closing | 139 in 64.6 s | 2.2 | 361 ms | 4,220 ms |
+| 4 | whole run, menus and loading included | 4,054 in 329.5 s | 12.3 | 33 ms | 6,791 ms |
+| 5 | last minute before closing | 175 in 62.4 s | 2.8 | 327 ms | 1,135 ms |
+| 5 | whole run, menus and loading included | 2,453 in 279.8 s | 8.8 | 33 ms | 10,433 ms |
+
+- No crash report in either (exit code 0).
+- In the same cell, `base` gave 361 and 327 ms against 588 and 578 ms with the switches off:
+  about 40 % shorter, two runs each. So `base` helps on this laptop, as it should. The run 1
+  figure of 66 ms was not in the cell.
+- The two `base` runs differ by 34 ms, more than the 10 ms between the two switches-off runs.
+- Nothing here says what `nvidia-8gb` does on this card.
+- The tester asked how frame generation will come to this fork. The `dlss-framegen` profile
+  on `main` has it (DLSS frame generation on RTX 40 and 50, FSR 3 elsewhere), with the files
+  from `scripts/get-nvidia-dlss.ps1`. Their download has no build number, so whether it has
+  that profile is not known.
+
 RTX 4070 Laptop GPU 8 GB (7,948 MB), Core i7-13700H, driver 621.24, tester rushbcykab. Crash
 report, "just launch the game"; profiles and build not given. Asked afterwards, the tester said
 the shader warm-up was done "for both" of their runs:

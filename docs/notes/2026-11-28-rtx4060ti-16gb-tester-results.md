@@ -52,5 +52,31 @@ readings from the screen, not the script's figures. In it they give the CPU as a
 - This is the first word of DLSS frame generation on an RTX 40 card; the `dlss-framegen`
   profile has it as not run yet. Readings by eye, so no profile changes.
 
-Not measured: a launcher pair with and without these profiles in the same scene, with the
-script's report for each, and the build numbers.
+## A launcher baseline on build 744
+
+The same tester, 2026-11-29: release build 744, commit `30ab54a` on `main`, launcher 0.4.0,
+driver 621.40,
+Core Ultra 7 265K (the script's reading again), 3840x2160 at 60 Hz, `base` only, warm-up done
+before testing, frame log on, boat mission. The report's other settings: DLSS preset 0,
+sharpness 0, frame generation multiplier 2, the GTA V style keys off, mouse capture and the
+panel on. A guess: the multiplier does nothing without frame generation turned on, which this
+run didn't have.
+
+| Span | fps | Median frame | 99 % under | Longest | Over 50 ms | Over 100 ms | Draws | Played | End |
+|---|---|---|---|---|---|---|---|---|---|
+| last 122 s | 3.8 | 225 ms | 1,432 ms | 2,370 ms | 330 | 313 | 1,935 | 127 s of 193 s | closed normally |
+
+- 225 ms against 156 ms on build 635 at the boat. This run had only 127 s of play, so its
+  window started almost at the start of play; the earlier one was the last 122 s of a longer
+  run. The two windows may not be the same moment, so this doesn't show build 744 is slower.
+- No black or missing parts on the form.
+- The tester's words, not a report: their own build of the same version runs more smoothly
+  than the launcher's. Turning off the launcher's "texture detail only when shown" made
+  characters and scenes load their detail sooner. That fits the guess in the section above if
+  the option is levels on demand, which is itself a guess from its name.
+  Their overlay's fps matched the fps Leonida shows.
+- They recorded videos of this run, of one with the four profiles above, and of a third run.
+  The videos are not added here; the second and third runs' reports haven't come in yet.
+
+Not measured: the run with the four profiles and the third run, as reports; whether the fps
+both counters show includes generated frames.
