@@ -102,8 +102,8 @@ as a new game and played through the prison into the robbery, hand-played.
   carried it too, followed by `0x887A0001` (invalid call). So this may be the same cause, the
   view size ([its note](2026-11-27-cbv-64k-limit.md)); a guess until a run with that fix. The
   two RTX 3060 removals in [their note](2026-11-27-rtx3060-12gb-tester-results.md) don't
-  show this cause: one gave no reason, the other points to memory. None of the eight earlier runs on
-  this card, without the warm-up, lost the device.
+  show this cause: one gave no reason, the other points to memory. None of the eight earlier runs
+  on this card, without the warm-up, lost the device.
 - The robbery was still corrupted after the warm-up: the tester saw constant black-and-white
   flashing and about 1 to 4 fps. So the warm-up fixes neither the boat's water nor the
   robbery's picture.
@@ -115,5 +115,58 @@ as a new game and played through the prison into the robbery, hand-played.
   bright edges with red and blue fringes on the walls. The same kind of picture as the earlier
   robbery shot, with far more draws.
 
-Not measured: any run with all eight on in the prison, on the same day as runs 1 to 7; the
-removal reason on the constant buffer view fix.
+## With the constant buffer view fix
+
+One run on a fresh download of `main` with the fix ([S-6 note](2026-11-27-cbv-64k-limit.md)),
+same driver (621.40), `base`, after the warm-up, hand-played. Build unknown (no git), in the
+tester's words the new one.
+
+| Span | Frames | fps | Median frame | Longest frame |
+|---|---|---|---|---|
+| last minute before closing | 325 in 61.2 s | 5.3 | 34 ms | 4,580 ms |
+| whole run, menus and loading included | 3,419 in 245.5 s | 13.9 | 33 ms | 4,580 ms |
+
+- It still lost the device: a crash report and exit code -2005270523 (`0x887A0005`), during the
+  boat mission's cutscene, before the player character could move. This time the tester gives
+  the reason as `0x887A0006`, `DXGI_ERROR_DEVICE_HUNG`: the card took too long on its work and
+  Windows reset it. The RTX 5080's removal before the fix was an invalid call, not a hang, so
+  on this card the fix did not stop the removal, and this one has another cause.
+- The last-minute median of 34 ms is cutscene frames near 30 fps; the 5.3 fps average says a
+  few long frames (up to 4,580 ms) took most of that minute. A hang that long on the card, just
+  before a removal, fits a single piece of work that never finishes (a guess).
+- The tester saw no missing textures or sound problems before the crash.
+- The robbery crash in the section above was in another scene, so this run doesn't say whether
+  the fix stopped that one.
+- The tester sent a screenshot of the console window at the crash, described here and not
+  added. It shows our host device removed with relay mode 1 (`LEONIDA_RELAY=1`) and two
+  submissions sent ahead, no breadcrumbs (`0x887A0004`, DRED off), and the removal as
+  `0x887A0006`. After it, buffer reads and writes failed with `0x887A0005` because the device
+  was already gone. No command is named: a diagnostics build with `LEONIDA_D3D12_DEBUG=1` would
+  be needed for that.
+
+## A second `nvidia-8gb` pair, from the launcher
+
+A pair the launcher ran, 2026-11-28: release build 625, commit `b89f2af` on `main` (so it has
+the constant buffer view fix), driver 621.40, 1920x1080 at 120 Hz, `base`, warm-up done before
+testing, frame log on. The launcher chose the order: `base` first, then `base` with
+`nvidia-8gb`. Figures are for the last 124 s of each run.
+
+| Run | fps | Median frame | 99 % under | Longest | Over 50 ms | Over 100 ms | Draws | Played | End |
+|---|---|---|---|---|---|---|---|---|---|
+| `base` | 6.9 | 64 ms | 810 ms | 1,712 ms | 579 | 335 | 8,028 | 558 s of 1,086 s | froze, stopped after 18:06 |
+| `base` and `nvidia-8gb` | 4.9 | 166 ms | 899 ms | 1,715 ms | 520 | 505 | 5,592 | 144 s of 240 s | device reset after 4:00 |
+
+- The two windows are not the same scene. The `base` run reached the robbery's escape from the
+  police, where the tester stopped; the `nvidia-8gb` run had only 144 s of play before the
+  device was reset, so its last two minutes were early in the game (a guess from the play
+  times). So 64 against 166 ms says nothing about the profile.
+- The `nvidia-8gb` run ended with the device removed (`0x887A0005`, crash report written). This
+  card also lost the device with `base` alone, twice (the robbery and the boat cutscene above),
+  so one removal with the profile doesn't show the profile causes it.
+- The `base` run froze, and the launcher stopped it: exit code 0, no device removed.
+- The tester felt about the same speed with the profile and saw a different picture, with no
+  black or missing parts. Their longer comment came through cut off after "In the prison, the
+  graphics are extremely dark."
+
+Not measured: any run with all eight on in the prison, on the same day as runs 1 to 7; a pair
+with and without `nvidia-8gb` in the same scene that both reach their time limit.
