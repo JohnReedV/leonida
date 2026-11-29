@@ -679,11 +679,24 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    let ended = result < 0 || required_size == 0;
+    if ended {
+        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
+    // An ended call leaves `CALLS` together with its status, not before: a
+    // waiter that does not find the call must read the final status.
+    let mut calls = lock(&CALLS);
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
+    let key = block as usize;
+    if ended
+        && calls
+            .get(&key)
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), call))
+    {
+        calls.remove(&key);
+    }
+    drop(calls);
     *done = true;
     call.finished.notify_all();
     drop(done);
@@ -1605,6 +1618,46 @@ mod tests {
             S_OK
         );
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
+    }
+
+    /// A wait that comes while a failed call cleans up waits for the
+    /// failure instead of reading `E_PENDING`.
+    #[test]
+    fn a_wait_during_cleanup_reads_the_final_status() {
+        static CLEANING: AtomicBool = AtomicBool::new(false);
+        extern "system" fn slow_cleanup(op: u32, _: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                CLEANING.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            S_OK
+        }
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let block: *mut AsyncBlock = &mut block;
+        assert_eq!(
+            XAsyncBegin(
+                block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(slow_cleanup)
+            ),
+            S_OK
+        );
+        let address = block as usize;
+        let failing =
+            std::thread::spawn(move || XAsyncComplete(address as *mut AsyncBlock, E_ABORT, 0));
+        let start = std::time::Instant::now();
+        while !CLEANING.load(Ordering::SeqCst) && start.elapsed().as_secs() < 5 {
+            std::thread::yield_now();
+        }
+        assert_eq!(XAsyncGetStatus(block, true), E_ABORT);
+        failing.join().unwrap();
     }
 
     #[test]
