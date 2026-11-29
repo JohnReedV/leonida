@@ -187,6 +187,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         leonida_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        leonida_gpu::title_memory_placeholder(at as usize, size);
+    }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         leonida_gpu::title_memory_write_combined(at as usize, size);
