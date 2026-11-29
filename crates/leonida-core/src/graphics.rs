@@ -20,6 +20,21 @@ pub struct Adapter {
     pub vram_mb: u64,
 }
 
+impl Adapter {
+    /// DXVK can hide NVIDIA's PCI ID behind AMD's while preserving the adapter name.
+    /// Keep profile matching on the named hardware in that specific case.
+    pub fn from_dxgi(name: String, vendor_id: u32, vram_mb: u64) -> Self {
+        let vendor = match vendor_id {
+            0x1002 if name.to_ascii_lowercase().starts_with("nvidia ") => "nvidia",
+            0x10de => "nvidia",
+            0x1002 => "amd",
+            0x8086 => "intel",
+            _ => "other",
+        };
+        Self { name, vendor: vendor.into(), vram_mb }
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicsSettings {
@@ -194,6 +209,9 @@ struct Profile {
     _measured: Option<String>,
     #[serde(default)]
     opt_in: bool,
+    /// Named groups select this profile only when its adapter matcher fits.
+    #[serde(default)]
+    presets: Vec<String>,
     #[serde(default, rename = "match")]
     matcher: Matcher,
     env: BTreeMap<String, Option<String>>,
@@ -331,7 +349,11 @@ pub fn resolve_with_saved(
                     ensure!(
                         profiles
                             .iter()
-                            .any(|profile| profile.name.to_lowercase() == *name),
+                            .any(|profile| {
+                                profile.name.eq_ignore_ascii_case(name)
+                                    || profile.presets.iter()
+                                        .any(|preset| preset.eq_ignore_ascii_case(name))
+                            }),
                         "unknown graphics profile {name:?}; check [graphics].profiles or LEONIDA_PROFILE"
                     );
                 }
@@ -344,6 +366,9 @@ pub fn resolve_with_saved(
                     Selection::Named(names) => {
                         profile.name.eq_ignore_ascii_case("base")
                             || names.contains(&profile.name.to_lowercase())
+                            || (profile.presets.iter().any(|preset| {
+                                names.contains(&preset.to_lowercase())
+                            }) && profile.matcher.matches(plan.gpu.as_ref())?)
                     }
                     Selection::None => false,
                 };
@@ -398,6 +423,15 @@ fn parse_catalog(text: &str, source: &str) -> Result<Vec<Profile>> {
             !profile.name.trim().is_empty() && profile.name.trim() == profile.name,
             "{source}: profile names must be nonempty without surrounding whitespace"
         );
+        for preset in &profile.presets {
+            ensure!(
+                !preset.is_empty()
+                    && preset.trim() == preset
+                    && !matches!(preset.to_ascii_lowercase().as_str(), "base" | "none" | "1"),
+                "{source}: profile {:?} has an invalid or reserved preset name {preset:?}",
+                profile.name
+            );
+        }
         for (name, value) in &profile.env {
             ensure!(
                 is_setting_key(name),
@@ -671,6 +705,159 @@ mod tests {
             assert_eq!(overridden.settings[key], "0");
             assert_eq!(overridden.sources[key], "environment");
         }
+    }
+
+    #[test]
+    fn dxvk_hidden_nvidia_selects_the_same_proton_profiles() {
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["proton".into()]),
+            ..Default::default()
+        };
+        let hidden = Adapter::from_dxgi("NVIDIA GeForce RTX 5090".into(), 0x1002, 32768);
+        let actual = resolve(&settings, Some(hidden), &env(&[]), None).unwrap();
+        let expected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(actual.profiles, expected.profiles);
+        assert_eq!(actual.settings, expected.settings);
+        for (name, id, vendor) in [
+            ("AMD Radeon RX 7900", 0x1002, "amd"),
+            ("AMD test NVIDIA", 0x1002, "amd"),
+            ("Intel Arc", 0x8086, "intel"),
+            ("NVIDIA test", 0xffff, "other"),
+            ("GeForce", 0x10de, "nvidia"),
+        ] {
+            assert_eq!(Adapter::from_dxgi(name.into(), id, 8192).vendor, vendor);
+        }
+    }
+
+    #[test]
+    fn proton_preset_matches_all_individual_profiles_on_nvidia() {
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["PrOtOn".into()]),
+            ..Default::default()
+        };
+        let plan = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        let individual = GraphicsSettings {
+            profiles: Some(vec![
+                "nvidia-code-tables".into(),
+                "readback-order".into(),
+                "nvidia-swap".into(),
+                "proton-page-writes".into(),
+                "proton-uint-images".into(),
+                "proton-pipeline-wait".into(),
+            ]),
+            ..Default::default()
+        };
+        let expected = resolve(&individual, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(plan.settings, expected.settings);
+        assert_eq!(plan.profiles, expected.profiles);
+        assert_eq!(plan.sources, expected.sources);
+        assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
+        assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "1");
+        assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
+        assert!(plan.profiles.iter().any(|name| name == "nvidia-swap"));
+        let overrides = env(&[
+            ("LEONIDA_PIPELINE_WAIT_CAP_MS", "0"),
+            ("LEONIDA_PAGE_WINDOW_LOCK", "0"),
+            ("LEONIDA_UINT_IMAGES", "0"),
+            ("LEONIDA_CODE_TABLE_CHUNKS", "0"),
+            ("LEONIDA_READBACK_ORDER", "0"),
+            ("LEONIDA_THIN", "0"),
+        ]);
+        let disabled = resolve(&settings, gpu(), &overrides, None).unwrap();
+        for key in overrides.keys() {
+            assert_eq!(disabled.settings[key], "0");
+            assert_eq!(disabled.sources[key], "environment");
+        }
+    }
+
+    #[test]
+    fn proton_preset_gates_nvidia_settings_and_keeps_explicit_overrides() {
+        for vendor in ["amd", "intel", "other", "unknown"] {
+            let adapter = (vendor != "unknown").then(|| Adapter {
+                name: "test adapter".into(),
+                vendor: vendor.into(),
+                vram_mb: 8192,
+            });
+            let plan = resolve(
+                &GraphicsSettings::default(),
+                adapter.clone(),
+                &env(&[("LEONIDA_PROFILE", "proton")]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.profiles,
+                [
+                    "base", "proton-page-writes", "proton-uint-images",
+                    "proton-pipeline-wait", "readback-order",
+                ]
+            );
+            assert_eq!(plan.settings["LEONIDA_PAGE_WINDOW_LOCK"], "1");
+            assert_eq!(plan.settings["LEONIDA_UINT_IMAGES"], "1");
+            assert_eq!(plan.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "5000");
+            assert!(!plan.settings.contains_key("LEONIDA_THIN"));
+            assert_eq!(plan.settings["LEONIDA_READBACK_ORDER"], "1");
+            assert!(!plan.settings.contains_key("LEONIDA_CODE_TABLE_CHUNKS"));
+            let explicit = resolve(
+                &GraphicsSettings::default(),
+                adapter,
+                &env(&[
+                    (
+                        "LEONIDA_PROFILE",
+                        "proton,nvidia-code-tables,proton-pipeline-wait",
+                    ),
+                    ("LEONIDA_READBACK_ORDER", "0"),
+                    ("LEONIDA_PIPELINE_WAIT_CAP_MS", "0"),
+                ]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(explicit.settings["LEONIDA_CODE_TABLE_CHUNKS"], "1");
+            assert_eq!(explicit.settings["LEONIDA_READBACK_ORDER"], "0");
+            assert_eq!(explicit.settings["LEONIDA_PIPELINE_WAIT_CAP_MS"], "0");
+        }
+    }
+
+    #[test]
+    fn preset_members_keep_catalog_order_and_local_overrides() {
+        let local = local(json!([
+            { "name": "local-proton", "opt_in": true, "presets": ["proton"],
+              "env": { "LEONIDA_READBACK_ORDER": "0" } }
+        ]));
+        let selected = env(&[("LEONIDA_PROFILE", "proton,readback-order")]);
+        let plan = resolve(&GraphicsSettings::default(), gpu(), &selected, Some(&local)).unwrap();
+        assert_eq!(plan.settings["LEONIDA_READBACK_ORDER"], "0");
+        assert_eq!(plan.sources["LEONIDA_READBACK_ORDER"], "profile:local-proton");
+        assert_eq!(
+            plan.profiles.iter().filter(|name| *name == "readback-order").count(),
+            1
+        );
+        for preset in ["", " proton", "none", "BASE", "1"] {
+            let invalid = local_with_preset(preset);
+            assert!(resolve(&GraphicsSettings::default(), gpu(), &selected, Some(&invalid)).is_err());
+        }
+    }
+
+    fn local_with_preset(preset: &str) -> String {
+        local(json!([{ "name": "test", "presets": [preset], "env": {} }]))
+    }
+
+    #[test]
+    fn proton_pipeline_wait_is_opt_in_and_can_be_disabled_explicitly() {
+        let key = "LEONIDA_PIPELINE_WAIT_CAP_MS";
+        let automatic = resolve(&GraphicsSettings::default(), gpu(), &env(&[]), None).unwrap();
+        assert!(!automatic.settings.contains_key(key));
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["nvidia-code-tables".into(), "proton-pipeline-wait".into()]),
+            ..Default::default()
+        };
+        let selected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(selected.settings[key], "5000");
+        assert_eq!(selected.settings["LEONIDA_CODE_TABLE_CHUNKS"], "1");
+        assert_eq!(selected.sources[key], "profile:proton-pipeline-wait");
+        let overridden = resolve(&settings, gpu(), &env(&[(key, "0")]), None).unwrap();
+        assert_eq!(overridden.settings[key], "0");
+        assert_eq!(overridden.sources[key], "environment");
     }
 
     #[test]

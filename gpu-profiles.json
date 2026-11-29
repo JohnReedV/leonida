@@ -3,6 +3,7 @@
     "LEONIDA_* switches the executable selects by its Direct3D adapter; this catalog is embedded at build time.",
     "Every profile whose match fits the PC's card is applied, in this order; a later one overrides an earlier one.",
     "match: vendor (nvidia, amd, intel, other), min_vram_mb, max_vram_mb, name (a wildcard on the card's name); empty matches every card.",
+    "presets: named groups selected like profiles; group members apply only when their match fits the adapter, in catalog order. Explicit profile names still bypass matching.",
     "opt_in: true: never applied by its match, only when [graphics].profiles or LEONIDA_PROFILE names it.",
     "A value of null cancels an earlier profile value. Explicit environment values override TOML graphics settings, which override profiles.",
     "Add a profile only with a measurement: the card, the CPU, the scene and the frame times before and after.",
@@ -40,7 +41,32 @@
       }
     },
     {
+      "name": "proton-page-writes",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "Opt-in overlapping-write guard from #135. i9-14900KS, 64 GB, RTX 5090, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, first room, 1920x1080 output: historical later-sample 3.66 -> 3.68 / 3.65 FPS; opening slower, synthetic throughput 3.7-4.0% lower. Current implementation has CPU-only tests in both switch modes, not new gameplay evidence. See docs/notes/2026-11-28-persistent-page-windows.md. Included when proton is selected; not an FPS optimization.",
+      "env": { "LEONIDA_PAGE_WINDOW_LOCK": "1" }
+    },
+    {
+      "name": "proton-uint-images",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "Opt-in integer volume correction from #120. RTX 5090, i9-14900KS, NVIDIA 580.173.02, Proton 11.0: authored 4x2x13 volume high-bit store probe, 104/104 wrong words -> 0/104 before the renderer replacement. Current renderer adaptation has authored tests; visible gameplay artifacts and long-session stability remain unresolved, with no FPS claim. See docs/notes/2026-11-27-r32-uint-volume-views.md. Included when proton is selected; other cards unmeasured.",
+      "env": { "LEONIDA_UINT_IMAGES": "1" }
+    },
+    {
+      "name": "proton-pipeline-wait",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0 and locally patched vkd3d-proton ec207, Series X at 3840x2160, first gameplay room, 2026-11-28. See docs/notes/2026-11-28-proton-pipeline-wait-profile.md for paired gameplay measurements and limits. Opt-in: avoids repeated waits for stuck pipelines; does not repair their missing output.",
+      "env": { "LEONIDA_PIPELINE_WAIT_CAP_MS": "5000" }
+    },
+    {
       "name": "nvidia-code-tables",
+      "presets": ["proton"],
       "opt_in": true,
       "match": { "vendor": "nvidia" },
       "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2.0, 2026-11-26: six refused compute pipelines went from 0/6 to 6/6 created in a compile-only comparison. Restored after the renderer replacement and rechecked on the same card/driver with Proton 11.0 and a locally patched vkd3d-proton on 2026-11-28: again 0/6 to 6/6. Series X, 3840x2160 swap chain, first gameplay room: character and room surfaces became visible, movement and camera control verified; dark/missing surfaces and pipeline stalls remain. No frame-rate improvement is claimed. See docs/notes/2026-11-28-proton-code-tables.md for the configuration and limits, and docs/fork-notes.md for the earlier compile-only comparison.",
@@ -48,6 +74,7 @@
     },
     {
       "name": "readback-order",
+      "presets": ["proton"],
       "opt_in": true,
       "match": {},
       "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2, 2026-11-27: shader-free one-texel copy and host-read regressions observed stale 0 before and correct 37 after in relay modes 0, 1 and 2. Gameplay frame-time cost is unmeasured; off by default pending a paired game run. See docs/fork-notes.md, texture readback ordering.",
@@ -73,8 +100,9 @@
     },
     {
       "name": "nvidia-swap",
+      "presets": ["proton"],
       "opt_in": true,
-      "match": {},
+      "match": { "vendor": "nvidia" },
       "measured": "RTX 3080 12 GB, driver 621.24, Ryzen 7 7800X3D, Series X, unattended measure-run.ps1, 2026-11-28: with base, 12.5 fps in play and 12.3 fps in the opening cutscene, against 9.2 and 3.4 fps for base alone on main; no device loss or crash report. Only this card was measured. See docs/notes/2026-11-28-nvidia-base.md. Local test of the gpu, shader, hle and formats crates of trustno1-coder/VIctory-NVIDIA 63b902f (renderer from codec-d/cool_fox f4b48ad). These are the switches the SETTINGS table of their play.rs at 63b902f turns on, renamed to LEONIDA_ (SLOT_EVICT, ALLOCATOR_TRIM and BUDGET_PACK are the memory stack by skornuta); path settings, LOG, DLSS, FRAMEGEN, FSR, MENU, FRAME_INTERVAL_US and PIPELINE_BOOK are left out. Their LEAVE_OUT (two shaders: decal heap defragmentation, heat haze) and the programs AMBIENT follows name the title's programs, so they are not here: put LEONIDA_LEAVE_OUT and LEONIDA_AMBIENT_PROGRAMS in gpu-profiles.local.json (docs/notes/2026-11-28-nvidia-base.md). Without them those two shaders run and the light stand-in does nothing. TEARING is ours: their crates allow tearing unless told not to, the runs above had it on, and here it is off unless a profile turns it on (a frame may tear on a screen without G-SYNC or FreeSync).",
       "env": {
         "LEONIDA_TEARING": "1",
