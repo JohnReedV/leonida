@@ -2014,7 +2014,7 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() {
+            if stage.shader.ambient.is_some() || (compute && crate::ambient::auto()) {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -3854,13 +3854,85 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+        if crate::ambient::on()
+            && let Some(role) = self.ambient_role(p)
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// Match the diffuse stand-in's passes by their bound outputs. The title's
+    /// shader names and hashes stay in the player's own settings, when used.
+    fn ambient_role(&self, p: &HostPipeline) -> Option<crate::ambient::Role> {
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role};
+        let stage = p.stages.first()?;
+        if stage.shader.ambient.is_some() || !crate::ambient::auto() {
+            return stage.shader.ambient;
+        }
+        let t = stage.translated();
+        let used = |kind, (slot, offset): (u8, u32)| {
+            t.used.iter().any(|u| {
+                u.kind == kind
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })
+        };
+        let output = |at: (u8, u32)| {
+            let (slot, offset) = at;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let View::Unordered(resource, ..) = view else { return None };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: the bound unordered view names a live host resource.
+            Some(unsafe { host.GetDesc() })
+        };
+        if used(ResourceType::Uav, LIGHT)
+            && used(ResourceType::Uav, (1, 128))
+            && used(ResourceType::Uav, (1, 208))
+            && used(ResourceType::Srv, DEPTH)
+            && used(ResourceType::Srv, (0, 184))
+            && used(ResourceType::Srv, (0, 304))
+            && output(LIGHT).is_some_and(|d| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Format.0 == 42
+                    && d.Width > 1
+                    && d.Height > 1
+            })
+        {
+            return Some(Role::Resolve);
+        }
+        if used(ResourceType::Uav, AIR)
+            && used(ResourceType::Srv, (0, 64))
+            && used(ResourceType::Srv, (0, 432))
+            && used(ResourceType::Cbv, (0, 800))
+            && output(AIR).is_some_and(|d| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                    && d.Format.0 == 26
+                    && d.Width > 1
+                    && d.Height > 1
+            })
+        {
+            return Some(Role::Air);
+        }
+        if used(ResourceType::Uav, RADIANCE)
+            && used(ResourceType::Srv, (0, 168))
+            && used(ResourceType::Srv, (0, 784))
+            && used(ResourceType::Srv, (1, 8))
+            && output(RADIANCE).is_some_and(|d| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Format.0 == 26
+                    && d.Width > 1
+                    && d.Height > 1
+            })
+        {
+            return Some(Role::Radiance);
+        }
+        None
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

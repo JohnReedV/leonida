@@ -154,6 +154,19 @@
       }
     },
     {
+      "name": "proton-ambient-auto",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, first gameplay room, 2026-11-29: automatic diffuse stand-in lifted a fixed wall region's mean pixel intensity from 9.02 to 23.94, with gameplay and camera input verified through 1,000 world frames. One 400-frame gameplay window ran at 6.67 fps without and 4.85 fps with automatic recognition; scene and cache differences prevent assigning that entire change to this profile. See docs/notes/2026-11-29-proton-dark-room.md. Only the first room and this card were measured. Opt-in through the proton preset or by name; other cards and title builds are unmeasured.",
+      "env": {
+        "LEONIDA_AMBIENT": "1",
+        "LEONIDA_AMBIENT_AUTO": "1",
+        "LEONIDA_AMBIENT_SHARE": "0.8",
+        "LEONIDA_AMBIENT_AIR": "1.5"
+      }
+    },
+    {
       "name": "dlss",
       "opt_in": true,
       "match": {},

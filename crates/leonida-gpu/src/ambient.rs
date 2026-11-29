@@ -50,8 +50,10 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 //!
-//! Which of the title's programs these are is not in this code: the user
-//! names them at run time ([`programs`]; sanchaton's way of naming them).
+//! `LEONIDA_AMBIENT_AUTO=1` recognizes the three diffuse passes from their
+//! bound resources on the tested build. The user can still name programs at
+//! run time ([`programs`]; sanchaton's way of naming them); names take
+//! precedence, and the reflection miss pass still requires a name.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -134,7 +136,7 @@ fn programs() -> &'static [(Role, Named)] {
     static SET: OnceLock<Vec<(Role, Named)>> = OnceLock::new();
     SET.get_or_init(|| {
         let set = parse_programs(&std::env::var("LEONIDA_AMBIENT_PROGRAMS").unwrap_or_default());
-        if set.is_empty() {
+        if set.is_empty() && !auto() {
             tracing::warn!(
                 "a stand-in is on but LEONIDA_AMBIENT_PROGRAMS names no programs, so it does \
                  nothing (docs/notes/2026-11-27-ambient-estimate.md)"
@@ -220,6 +222,13 @@ fn set() -> Set {
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
     (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+}
+
+/// Infer the three diffuse stand-in passes from the views bound at dispatch.
+/// This stays opt-in because another title build may reuse the same layout.
+pub(crate) fn auto() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_AMBIENT_AUTO").is_some_and(|v| v == "1"))
 }
 
 /// `LEONIDA_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
