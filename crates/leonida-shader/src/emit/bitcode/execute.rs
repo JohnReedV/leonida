@@ -161,3 +161,65 @@ pub(crate) fn check_image_store_exec_guard(m: &Module) {
         "the numeric class branch must remain inside the original EXEC branch"
     );
 }
+
+/// A masked lane may have no buffer descriptor: suppress the access itself.
+pub(crate) fn check_buffer_load_guards(m: &Module) {
+    let mut reads = 0;
+    for (index, block) in m.blocks.iter().enumerate() {
+        for &id in &block.body {
+            let Op::Call(f, args) = &m.insts[id as usize].op else {
+                continue;
+            };
+            if !matches!(
+                m.funcs[*f as usize].name.as_str(),
+                "dx.op.bufferLoad.f32" | "dx.op.rawBufferLoad.f32"
+            ) {
+                continue;
+            }
+            // The d16 fixture also reads the bounded host format table through a root SRV.
+            // Only its descriptor-heap buffer access is the instruction under test.
+            let V::Inst(handle) = args[1] else { panic!("annotated handle"); };
+            let Op::Call(_, annotation) = &m.insts[handle as usize].op else {
+                panic!("handle annotation");
+            };
+            let V::Inst(handle) = annotation[1] else { panic!("resource handle"); };
+            let Op::Call(create, _) = &m.insts[handle as usize].op else {
+                panic!("handle creation");
+            };
+            if m.funcs[*create as usize].name == "dx.op.createHandleFromBinding" {
+                continue;
+            }
+            assert_eq!(m.funcs[*create as usize].name, "dx.op.createHandleFromHeap");
+            reads += 1;
+            assert!(
+                m.blocks.iter().any(|b| matches!(b.term,
+                Some(Term::CondBr(_, yes, no)) if yes == index && no != index)),
+                "buffer read must execute only in active lanes"
+            );
+        }
+    }
+    assert_eq!(reads, 1);
+    for (index, block) in m.blocks.iter().enumerate() {
+        let mut predecessors = Vec::new();
+        for (from, b) in m.blocks.iter().enumerate() {
+            match b.term {
+                Some(Term::Br(to)) if to == index => predecessors.push(from),
+                Some(Term::CondBr(_, yes, no)) if yes == index || no == index => {
+                    predecessors.push(from)
+                }
+                _ => {}
+            }
+        }
+        for &id in &block.phis {
+            let Op::Phi(args) = &m.insts[id as usize].op else {
+                panic!("expected phi");
+            };
+            let mut incoming: Vec<_> = args.iter().map(|(_, from)| *from).collect();
+            incoming.sort_unstable();
+            assert_eq!(
+                incoming, predecessors,
+                "phi must cover both load and inactive paths"
+            );
+        }
+    }
+}
