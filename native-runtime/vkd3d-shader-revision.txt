@@ -1,0 +1,12 @@
+--- a/libs/vkd3d-shader/vkd3d_shader_main.c
++++ b/libs/vkd3d-shader/vkd3d_shader_main.c
+@@ -551,7 +551,8 @@
+     if (aux_quirks)
+         *aux_quirks = quirks;
+ 
+-    return quirk_hash ^ 1;
++    /* Handle sinking without descriptor QA changes SPIR-V. Reject older cached shaders. */
++    return quirk_hash ^ 2;
+ }
+ 
+ struct vkd3d_shader_stage_io_entry *vkd3d_shader_stage_io_map_append(struct vkd3d_shader_stage_io_map *map,

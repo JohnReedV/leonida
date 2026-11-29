@@ -170,11 +170,12 @@ cargo xwin build --release --locked --target x86_64-pc-windows-msvc -p leonida
 ```
 
 Put the game executable named by `MicrosoftGame.config` beside that manifest and the rest of your
-game files. On the tested NVIDIA PC, Proton 11.0's bundled vkd3d-proton 3.0.0 exited while
-creating compute pipelines during world loading. For that combination, download vkd3d-proton
-3.2.0 or newer from the [official package workflow][vkd3d-proton] and extract it outside this
-repository. Its `x64` folder must contain matching `d3d12.dll` and `d3d12core.dll` files.
-Then run:
+game files. On the tested NVIDIA PC, older vkd3d-proton compilers overflowed their worker
+stacks during world loading. A newer compiler also needed a resource-handle correction to
+avoid the subsequent GPU wait. Use the pinned revision and all three source patches in
+[native-runtime/README.md](native-runtime/README.md), built outside this repository.
+The output folder must contain matching `d3d12.dll` and `d3d12core.dll` files. A generic
+3.2.0 package does not include these corrections. Then run:
 
 ```sh
 ./scripts/run-gta6-linux.sh \
@@ -192,6 +193,12 @@ stay under `~/.local/share/leonida/proton` (or `$XDG_DATA_HOME/leonida/proton`).
 chooses another location outside the repository. For symlinks to files in another directory,
 pass `--read-only-dir` for each target directory. `--bind-only` checks imports without starting
 the title.
+
+The Linux launcher also keeps NVIDIA's compiled shaders in this state directory,
+with a 10 GiB disk-cache limit. This keeps vkd3d's shader identifiers and the
+driver's matching binaries together instead of competing with other Steam apps'
+cache entries. An explicitly set `__GL_SHADER_DISK_CACHE_SIZE` takes precedence.
+Other GPU drivers ignore these NVIDIA settings.
 
 The launcher copies the newer vkd3d-proton DLL pair only into its dedicated Wine prefix. If
 your Proton already includes a working version, omit `--vkd3d-dir` to use its bundled pair.
@@ -237,17 +244,18 @@ current Proton opt-ins below; individual profiles and explicit setting overrides
 |---|---|---|
 | `proton-page-writes` | Exclude overlapping physical-page writes (`LEONIDA_PAGE_WINDOW_LOCK=1`, #135) | All |
 | `proton-uint-images` | Preserve integer volume bits (`LEONIDA_UINT_IMAGES=1`, #120) | All |
-| `proton-pipeline-wait` | Stop repeated waits after 5000 ms per unfinished pipeline | All |
+| `proton-buffer-exec` | Prevent inactive lanes from reading typed/raw buffers | NVIDIA only |
 | `readback-order` | Sets nothing: the current renderer does not read the `LEONIDA_READBACK_ORDER=1` it used to set; kept so configs that name it still load | All |
 | `nvidia-code-tables` | Bounded shader code tables | NVIDIA only |
 | `nvidia-swap` | NVIDIA renderer tuning | NVIDIA only |
 
 The preset itself remains opt-in. It includes the component tradeoffs: the page-write guard
-can cost throughput, the wait cap can miss draws from slow pipelines, and NVIDIA tuning can
-change rendering. Other vendors and unknown adapters skip both NVIDIA profiles and have not
+can cost throughput, and NVIDIA tuning can change rendering. Other vendors and unknown
+adapters skip the NVIDIA profiles and have not
 been playtested. The integer-image correction has authored validation but has not been shown
-to fix the remaining visible artifacts. On the tested RTX 5090/Proton runtime, the complete preset reached input-responsive gameplay
-and measured 7.10 FPS in the first room, versus earlier individual selections at 7.15-7.29 FPS.
+to fix the remaining visible artifacts. The earlier preset, which included a pipeline wait cap, reached input-responsive gameplay
+on the tested RTX 5090/Proton runtime and measured 7.10 FPS in the first room, versus earlier
+individual selections at 7.15-7.29 FPS. These are historical figures, not measurements of this revision.
 The repeat reused native caches and paused competing workspace scans; existing rendering
 defects remain. This does not establish performance or stability on other configurations.
 
@@ -255,6 +263,14 @@ It does not install or change Proton/vkd3d DLLs, resurrect removed shader paths,
 generation, or enable closed experiments. Remove `proton` to return to the usual defaults;
 select the individual profiles above for a smaller set. See the
 [complete inventory and validation limits](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
+
+The current preset removes the pipeline wait cap. It requires the
+[corrected native runtime](native-runtime/README.md) to resolve the observed compiler stack
+overflows and later GPU wait. The old `proton-pipeline-wait` profile remains an explicit
+fallback for older runtimes. A 1,500-world-frame test with the corrected runtime reached
+input-responsive gameplay. A subsequent 1,000-world-frame launcher replay confirmed the
+intro is visible without the whiteout; steady 30 FPS remains unresolved. See the
+[startup validation note](docs/notes/2026-11-29-proton-compiler-stacks.md).
 
 For the optional NVIDIA shader compatibility fix, select `nvidia-code-tables`:
 

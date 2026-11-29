@@ -2178,6 +2178,10 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
 /// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
 fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
+    build_table_typed_cs_guarded(body, used, false)
+}
+
+fn build_table_typed_cs_guarded(body: &[u32], used: Vec<UsedResource>, guards: bool) -> HostShader {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
     words.extend_from_slice(body);
@@ -2207,7 +2211,8 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
-    let lowered = lower::lower(&lower::Parts {
+    let lower = if guards { lower::lower_with_buffer_guards } else { lower::lower };
+    let lowered = lower(&lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -2384,6 +2389,15 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
 /// exact integer bits for `R16_UINT`, `R16_SINT`, and `R32_UINT`.
 #[test]
 fn typed_non_d16_table_load_preserves_integer_bits() {
+    typed_table_load(false);
+}
+
+#[test]
+fn guarded_buffer_load_preserves_inactive_lanes() {
+    typed_table_load(true);
+}
+
+fn typed_table_load(guards: bool) {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
     };
@@ -2392,8 +2406,15 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
     // s[8:11] = table[0] (src typed SRV), s[12:15] = table[1] (raw UAV out)
     body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
     body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+    if guards {
+        body.push(0x7E04_0287); // v_mov_b32 v2, 7: inactive result sentinel
+        body.push(0x7DA4_0080); // v_cmpx_eq_u32 exec_lo, 0, v0: only lane 0
+    }
     // buffer_load_format_x v2, v0, s[8:11], 0 idxen (op 0x00)
     body.extend_from_slice(&mubuf_idxen(0x00, 2, 0, 8));
+    if guards {
+        body.push(0xBEFE_03C1); // s_mov_b32 exec_lo, -1: store every lane's result
+    }
     // v4 = v0 << 2 (byte offset = thread * 4)
     body.push(0x3408_0082); // v_lshlrev_b32 v4, 2, v0
     // buffer_store_dword v2, v4, s[12:15], 0 offen (op 0x1C, offen bit 12)
@@ -2423,7 +2444,7 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             slot: 0,
         },
     ];
-    let shader = build_table_typed_cs(&body, used);
+    let shader = build_table_typed_cs_guarded(&body, used, guards);
     // Non-d16 typed loads stay untouched (no SLOT_TABLE_STRIDES root SRV, no
     // CFG branches) so non-d16 pixel/mesh/particle/skinning shaders keep
     // identical DXIL and pipeline cache keys while still preserving raw bits.
@@ -2489,6 +2510,7 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
+            let want = if guards { [want[0], 7, 7, 7] } else { want };
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
         }
     }

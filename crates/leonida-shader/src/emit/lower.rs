@@ -134,19 +134,26 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let enabled = std::env::var_os("LEONIDA_UINT_IMAGES").is_some_and(|v| v == "1");
-    lower_options(parts, counted, enabled)
+    let guards = std::env::var_os("LEONIDA_BUFFER_LOAD_GUARDS").is_some_and(|v| v == "1");
+    lower_options(parts, counted, enabled, guards)
 }
 
 #[cfg(test)]
 pub(super) fn lower_with_image_classes(parts: &Parts, enabled: bool) -> Result<Lowered, ShaderError> {
-    lower_options(parts, counted_in_threads(parts), enabled)
+    lower_options(parts, counted_in_threads(parts), enabled, false)
 }
 
-fn lower_options(parts: &Parts, counted: bool, enabled: bool) -> Result<Lowered, ShaderError> {
+#[cfg(all(test, windows))]
+pub(super) fn lower_with_buffer_guards(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_options(parts, counted_in_threads(parts), false, true)
+}
+
+fn lower_options(parts: &Parts, counted: bool, enabled: bool, guards: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
         let mut lower = Lower::new(parts, &bad);
         lower.uint_images = enabled;
+        lower.buffer_load_guards = guards;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -331,6 +338,9 @@ struct Lower<'a> {
     user_reads: BTreeMap<u32, UserData>,
     image_bindings: Vec<ImageBinding>,
     uint_images: bool,
+    // Suppress reads from descriptors belonging to inactive console lanes.
+    // Opt-in until the divergent read path is measured on other host GPUs.
+    buffer_load_guards: bool,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -2102,6 +2112,7 @@ impl<'a> Lower<'a> {
             user_reads: BTreeMap::new(),
             image_bindings: Vec::new(),
             uint_images: false,
+            buffer_load_guards: false,
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -11803,3 +11814,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "buffer_guard_tests.rs"]
+mod buffer_guard_tests;

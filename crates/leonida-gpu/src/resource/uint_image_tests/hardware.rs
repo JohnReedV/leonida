@@ -152,7 +152,7 @@ fn integer_volumes_preserve_literal_and_runtime_bits() {
     for (store, shaders) in programs {
         run(store, shaders);
     }
-    eprintln!("uint-image suite complete: 32 cases, 104 load and store words per case");
+    eprintln!("uint-image suite complete: 36 cases, 104 load and store words per case");
 }
 
 fn run(store: Store, [srv, uav]: [HostShader; 2]) {
@@ -233,13 +233,20 @@ fn run(store: Store, [srv, uav]: [HostShader; 2]) {
     let volume_bytes = u64::from(f.RowPitch * rows * DEPTH);
     assert_eq!(volume_bytes % 512, 0);
     let special_words = std::array::from_fn(|i| SPECIAL[i % SPECIAL.len()]);
-    let expected_load = if store == Store::Computed {
+    let input_words = if matches!(store, Store::Computed | Store::MaskedLoad) {
         seeded_words()
     } else {
         special_words
     };
+    let expected_load: [u32; WORDS] = std::array::from_fn(|i| {
+        if store == Store::MaskedLoad && coordinates(i).0 != 0 {
+            0x1234_5678
+        } else {
+            input_words[i]
+        }
+    });
     let expected_store = match store {
-        Store::Computed => expected_stores(),
+        Store::Computed | Store::MaskedLoad => expected_stores(),
         Store::Literal(value) => [value; WORDS],
         Store::Runtime => special_words,
     };
@@ -251,7 +258,7 @@ fn run(store: Store, [srv, uav]: [HostShader; 2]) {
     // SAFETY: the upload mapping contains the two fully initialized volumes and raw seed.
     unsafe {
         mapped.write_bytes(SENTINEL, upload_size as usize);
-        for (i, word) in expected_load.iter().enumerate() {
+        for (i, word) in input_words.iter().enumerate() {
             mapped
                 .add(byte_offset(i, row_pitch))
                 .copy_from_nonoverlapping(word.to_le_bytes().as_ptr(), 4);
@@ -528,6 +535,7 @@ fn run(store: Store, [srv, uav]: [HostShader; 2]) {
     eprintln!("uint-image 3D shape={WIDTH}x{HEIGHT}x{DEPTH} words={WORDS} row_pitch={row_pitch}");
     eprintln!("uint-image expected load={expected_load:08x?}");
     eprintln!("uint-image expected store={expected_store:08x?}");
+    let masked = store == Store::MaskedLoad;
     for (i, ((load, store), (name, _))) in results.iter().zip(cases).enumerate() {
         eprintln!("uint-image {name} load={load:08x?}");
         eprintln!("uint-image {name} store={store:08x?}");
@@ -544,6 +552,11 @@ fn run(store: Store, [srv, uav]: [HostShader; 2]) {
         eprintln!("uint-image {name} load_mismatches={load_diff} store_mismatches={store_diff}");
         assert!(!load.contains(&(u32::from_ne_bytes([SENTINEL; 4]) ^ LOAD_TAG)));
         assert!(!store.contains(&u32::from_ne_bytes([SENTINEL; 4])));
+        if masked {
+            for (n, value) in load.iter().enumerate().filter(|(n, _)| coordinates(*n).0 != 0) {
+                assert_eq!(*value, 0x1234_5678, "{name} inactive lane {n}");
+            }
+        }
         if i % 2 != 0 {
             assert_eq!(*load, expected_load, "{name} load");
             assert_eq!(*store, expected_store, "{name} store");
