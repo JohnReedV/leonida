@@ -674,6 +674,24 @@ mod tests {
     }
 
     #[test]
+    fn proton_pipeline_wait_is_opt_in_and_can_be_disabled_explicitly() {
+        let key = "LEONIDA_PIPELINE_WAIT_CAP_MS";
+        let automatic = resolve(&GraphicsSettings::default(), gpu(), &env(&[]), None).unwrap();
+        assert!(!automatic.settings.contains_key(key));
+        let settings = GraphicsSettings {
+            profiles: Some(vec!["nvidia-code-tables".into(), "proton-pipeline-wait".into()]),
+            ..Default::default()
+        };
+        let selected = resolve(&settings, gpu(), &env(&[]), None).unwrap();
+        assert_eq!(selected.settings[key], "5000");
+        assert_eq!(selected.settings["LEONIDA_CODE_TABLE_CHUNKS"], "1");
+        assert_eq!(selected.sources[key], "profile:proton-pipeline-wait");
+        let overridden = resolve(&settings, gpu(), &env(&[(key, "0")]), None).unwrap();
+        assert_eq!(overridden.settings[key], "0");
+        assert_eq!(overridden.sources[key], "environment");
+    }
+
+    #[test]
     fn explicit_profiles_are_case_insensitive_and_include_base() {
         let settings = GraphicsSettings {
             profiles: Some(vec!["missing".into()]),

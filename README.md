@@ -236,6 +236,16 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
+For the optional Proton pipeline-wait workaround, add `proton-pipeline-wait` to your existing
+`profiles` list and launch normally. It limits repeated waits for one unfinished pipeline to
+five seconds in total. Compilation continues, completed pipelines are used normally, and
+screen passes keep their longer wait budget. Remove the profile to restore unlimited waits.
+
+This can help when compiler workers are stuck and every frame waits for the same pipelines.
+It does not fix those pipelines or their missing output. A legitimately slow pipeline can
+miss draws after its allowance is used, so this remains opt-in. See the
+[gameplay measurements and tested runtime](docs/notes/2026-11-28-proton-pipeline-wait-profile.md).
+
 #### VIctory-NVIDIA's settings (`nvidia-swap`, NVIDIA cards, off by default)
 
 The `nvidia-swap` profile turns on the speed switches trustno1-coder/VIctory-NVIDIA uses. On one

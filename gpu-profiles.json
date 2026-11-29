@@ -40,6 +40,13 @@
       }
     },
     {
+      "name": "proton-pipeline-wait",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0 and locally patched vkd3d-proton ec207, Series X at 3840x2160, first gameplay room, 2026-11-28. See docs/notes/2026-11-28-proton-pipeline-wait-profile.md for paired gameplay measurements and limits. Opt-in: avoids repeated waits for stuck pipelines; does not repair their missing output.",
+      "env": { "LEONIDA_PIPELINE_WAIT_CAP_MS": "5000" }
+    },
+    {
       "name": "nvidia-code-tables",
       "opt_in": true,
       "match": { "vendor": "nvidia" },
