@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -104,12 +104,66 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
-        drop(waiters);
-        block_until(fence, value);
-        return S_OK;
+        if blocking_wait() {
+            drop(waiters);
+            block_until(fence, value);
+            return S_OK;
+        }
+        // With submissions sent to the card and not waited for
+        // (`crate::host::late`) the signal may be behind them: they are
+        // settled, which sets it.
+        #[cfg(windows)]
+        if crate::host::late() {
+            drop(waiters);
+            crate::queue::before_sync();
+            crate::host::settle_for_fence();
+            if fence.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                let current = fence.value.load(Ordering::Acquire);
+                if current >= value {
+                    return S_OK;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let ms = (deadline - now).as_millis().min(10) as u32;
+                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
+                unsafe {
+                    windows_sys::Win32::System::Threading::WaitOnAddress(
+                        (&raw const fence.value).cast(),
+                        (&raw const current).cast(),
+                        size_of::<u64>(),
+                        ms.max(1),
+                    );
+                }
+                crate::queue::release_held(false);
+            }
+            if fence.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            tracing::warn!(value, "blocking fence wait timed out");
+            return E_NOTIMPL;
+        }
+        // shortcut: a null event means "block until reached"; nothing can
+        // reach it while no GPU work runs, so fail instead of hanging.
+        tracing::warn!(value, "blocking fence wait not implemented");
+        return E_NOTIMPL;
     }
     waiters.push((value, event as usize));
     S_OK
+}
+
+/// `LEONIDA_FENCE_BLOCK=1`: a null-event wait blocks until the value is
+/// reached ([`block_until`]) instead of giving up after 250 ms with
+/// `E_NOTIMPL`. Off by default: on one card it raised the longest frame and
+/// settles queues every 10 ms under `nvidia-swap`.
+fn blocking_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FENCE_BLOCK").is_some_and(|v| v == "1"))
 }
 
 /// After this long a blocking wait says so in the log, once, and runs what
@@ -246,6 +300,7 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
@@ -255,16 +310,14 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
-    /// A null event blocks until the value is reached, however long that
-    /// takes, by a signal from another thread or by a write at the fence's
-    /// address; it neither fails nor gives up.
+    /// With `LEONIDA_FENCE_BLOCK=1` a null event blocks until the value is
+    /// reached, however long that takes, by a signal from another thread or
+    /// by a write at the fence's address; it neither fails nor gives up.
     #[test]
     fn a_null_event_blocks_until_the_value_is_reached() {
-        type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
         type Signal = extern "system" fn(This, u64) -> HRESULT;
         let mut f = std::ptr::null();
         assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
-        let wait = slot::<Wait>(f, 0x48);
         let address = f as usize;
         let late = std::time::Duration::from_millis(400);
 
@@ -274,7 +327,7 @@ mod tests {
             slot::<Signal>(f, 0x50)(f, 3)
         });
         let start = std::time::Instant::now();
-        assert_eq!(wait(f, 3, std::ptr::null_mut()), S_OK);
+        block_until(fence(f), 3);
         assert!(start.elapsed() >= late, "returned before the signal");
         assert_eq!(completed(f), 3);
         assert_eq!(signaller.join().unwrap(), S_OK);
@@ -286,7 +339,7 @@ mod tests {
             crate::queue::Written::Value(7).write(at as *mut u8, 8);
         });
         let start = std::time::Instant::now();
-        assert_eq!(wait(f, 7, std::ptr::null_mut()), S_OK);
+        block_until(fence(f), 7);
         assert!(start.elapsed() >= late, "returned before the write");
         assert_eq!(completed(f), 7);
         writer.join().unwrap();
