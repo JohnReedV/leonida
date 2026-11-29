@@ -139,3 +139,29 @@ and staged whitespace checks pass. The ordinary full suite cannot compile on
 Linux: unchanged loader code references Windows-only modules. The core suite also
 has an unchanged Linux lock-file expectation failure. Both failures were reproduced
 from the exact main revision above; native Windows CI is the full-suite authority.
+
+## Base-versus-branch FPS comparison
+
+One measured game run per build on November 29, after a separate cache warm-up,
+using the RTX 5090 configuration above at 3840 x 2160. The base is main
+`5d7cacf8`; the tested PR code is `20d5c6c6`. Both use the same corrected native
+runtime, Linux launcher, starting save and unskipped opening, with their own normal
+`proton` preset. This isolates Leonida code and preset changes; the native compiler
+startup comparison is documented separately above.
+
+| Build | First-room median FPS | Median frame time | Samples |
+|---|---:|---:|---:|
+| Base main | 6.9 | 144.4 ms | 11 |
+| PR code | 7.4 | 135.4 ms | 10 |
+
+The matched window is world +600 through +1,000, at the same first-room viewpoint,
+with no movement and zero pipelines compiling in either sample. Both completed
+1,000 world frames without a new crash report, stack overflow or device loss.
+Private frame checks confirm the same room and camera position, with idle animation
+differences. No local build or test ran alongside these measurements.
+
+For completeness, elapsed-frame rates over the early opening's world +2 through
++80 were 4.14 FPS on main and 3.46 FPS on the PR. The moving cutscene cameras
+were not synchronized, so that span is not a matched-scene performance comparison.
+Only one measured run per build was requested; repeatability is untested. These
+figures complete the before/after comparison and do not establish smooth 30 FPS.
