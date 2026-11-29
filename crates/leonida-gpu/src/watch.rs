@@ -259,8 +259,29 @@ thread_local! {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    kernel_written_with(first, last, mapped_watch())
+}
+
+/// `LEONIDA_WATCH_MAPPED=1` bypasses kernel queries for ranges containing a
+/// section view already recorded by the runtime. Such memory cannot have
+/// MEM_WRITE_WATCH. Returning None still sends the caller through its normal
+/// guard or full-copy fallback; no range is marked clean here. Off by default.
+fn mapped_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_WATCH_MAPPED").is_some_and(|v| v == "1"))
+}
+
+fn kernel_written_with(first: usize, last: usize, mapped: bool) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // Consult current mappings, not a cached failed query: addresses can be
+    // reused for private write-watched allocations after a view is unmapped.
+    // A concurrent remap can only select the conservative fallback.
+    if mapped && crate::inplace::overlaps_view(first * PAGE, (last - first) * PAGE) {
+        #[cfg(feature = "diagnostics")]
+        tally(13, 1);
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -1517,7 +1538,7 @@ fn published(start: usize, end: usize) -> bool {
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
 /// 4 KiB pages they found written.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
@@ -1526,7 +1547,7 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 14] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -4270,6 +4291,51 @@ mod tests {
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
     }
 
+    #[test]
+    fn bypassing_mapped_write_watch_keeps_alias_writes_visible() {
+        let (section, one, two) = two_views(BLOCK);
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, false), None);
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, true), None);
+        assert!(guard(one, one + BLOCK).unwrap().contains(&(one / PAGE)));
+        // SAFETY: a writable alias; the normal handler opens any guard.
+        unsafe { (two as *mut u8).write_volatile(37) };
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, true), None);
+        assert!(guard(one, one + BLOCK).unwrap().contains(&(one / PAGE)));
+        drop_views(section, &[one, two], BLOCK);
+        assert!(!crate::inplace::overlaps_view(one, BLOCK));
+        assert!(!crate::inplace::overlaps_view(two, BLOCK));
+    }
+
+    #[test]
+    fn bypassing_mapped_write_watch_does_not_cache_an_address_or_reset_writes() {
+        // SAFETY: a private allocation owned by this test, released below.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        let first = at / PAGE;
+        assert!(kernel_written_with(first, first + 1, true).is_some());
+        // Model the runtime's record during a mapping change. The bypass
+        // must not reset the OS bits, or remember a rejected address after
+        // the runtime removes that record.
+        crate::inplace::title_memory_view(at, BLOCK, usize::MAX, 0);
+        // SAFETY: the test's live writable allocation.
+        unsafe { (at as *mut u8).write_volatile(19) };
+        assert_eq!(kernel_written_with(first, first + 1, true), None);
+        crate::inplace::views_gone(at, BLOCK);
+        let written = kernel_written_with(first, first + 1, true).unwrap();
+        assert!(written.iter().any(|&(page, parts)| page == first && parts & 1 != 0));
+        assert_eq!(kernel_written_with(first, first + 1, true), Some(Vec::new()));
+        title_memory_unmapping(at, BLOCK);
+        // SAFETY: this test owns the allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// The title wrote the pages of a guarded texture through another view
     /// of them: the fault at that view is the guard's to see, and the
     /// guarded view's next check reports the pages written.
@@ -4316,6 +4382,15 @@ mod tests {
     /// as written, and it is guarded as any view from then on.
     #[test]
     fn a_view_in_the_books_alone_is_guarded_there() {
+        check_view_in_books(false);
+    }
+
+    #[test]
+    fn a_tracked_placeholder_with_a_view_in_books_is_not_an_empty_hole() {
+        check_view_in_books(true);
+    }
+
+    fn check_view_in_books(tracked: bool) {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
             MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
@@ -4342,6 +4417,9 @@ mod tests {
             assert_ne!(real, 0);
             (soft, section, real)
         };
+        if tracked {
+            guards().placeholders.insert(soft, SIZE);
+        }
         // As the runtime tells of them: the one in the books first known as
         // such, then told of as mapped.
         IN_BOOKS.lock().unwrap().push((soft, SIZE, 0));
@@ -4398,6 +4476,9 @@ mod tests {
         assert_eq!(guard(soft, soft + SIZE), Some(block(soft, 0)));
         // SAFETY: the bytes went into the section's page.
         assert_eq!(unsafe { ((real + 8) as *const u8).read_volatile() }, 2);
+        if tracked {
+            title_memory_freed(soft, SIZE);
+        }
         for at in [soft, real] {
             title_memory_remapped(at, SIZE);
             // SAFETY: our views.
