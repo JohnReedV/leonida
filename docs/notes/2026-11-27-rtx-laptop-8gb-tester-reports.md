@@ -71,6 +71,34 @@ saved.
   from `scripts/get-nvidia-dlss.ps1`. Their download has no build number, so whether it has
   that profile is not known.
 
+A pair the launcher ran, same tester, 2026-11-29: release build 751, commit `0996bc3` on `main`,
+launcher 0.4.0, same driver, 2560x1600 at 165 Hz, warm-up done before testing, frame log on, no
+other settings. The launcher chose the order: `base` with `nvidia-8gb` first, then `base` alone.
+Build 751 has the same eight switches in `base` and the same two in `nvidia-8gb` as the
+profiles described above. Figures are for the last 121 s of play in each run.
+
+| Run | fps | Median | 99 % under | Longest | Over 50 ms | Draws | Last minute | Played | End |
+|---|---|---|---|---|---|---|---|---|---|
+| `base` and `nvidia-8gb` | 2.8 | 121 ms | 3,667 ms | 5,592 ms | 199 | 2,056 | 1.6 fps, 534 ms, 13 draws | 156 s of 293 s | froze, stopped after 4:53 |
+| `base` | 5.7 | 33 ms | 1,265 ms | 1,785 ms | 168 | 3,420 | 9.8 fps, 33 ms, 3,290 draws | 238 s of 388 s | closed normally |
+
+- The run with the profile froze on the black title card at the start of the prologue, as it
+  faded, and the launcher stopped it (exit code 1, no crash report, the device not removed).
+  Its last minute had 13 draws, the title card, so its figures are mostly that card and say
+  nothing about the profile's frame time. The freeze may or may not come from the profile:
+  one run, and the RTX 4060 Ti 8 GB froze once with `base` alone
+  ([its note](2026-11-27-rtx4060ti-8gb-switch-tests.md)).
+- The `base` run was in the cell at the start of the prologue, the place of runs 2 to 5. Its
+  median was 33 ms, against 327 and 361 ms with `base` there on the older download. The
+  switches are the same, so the difference is the build or the moment the window caught. A
+  guess: build 751 is much faster here; one run, so a second `base` run in the cell would
+  tell. The tester saw decent textures in this run.
+- The form says black or missing parts in one run; a guess from the tester's words that this
+  is the black title card of the frozen run.
+
+Not measured: `nvidia-8gb` on this card. A pair in the other order, both reaching the cell,
+would be the next try.
+
 RTX 4070 Laptop GPU 8 GB (7,948 MB), Core i7-13700H, driver 621.24, tester rushbcykab. Crash
 report, "just launch the game"; profiles and build not given. Asked afterwards, the tester said
 the shader warm-up was done "for both" of their runs:
