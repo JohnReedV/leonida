@@ -266,7 +266,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
-/// (`LEONIDA_CARD_ROOM_FOR_BUFFERS=1`; off by default).
+/// (`LEONIDA_CARD_ROOM_FOR_BUFFERS=0` turns it off; on by default).
 ///
 /// The copies are made in one burst when the world loads (run 189: 94 of
 /// its 95 within two seconds, right before the first world frame), and
@@ -965,9 +965,9 @@ mod card_tests {
 
 /// Whether the copy-back of what shaders wrote runs on a thread of its own,
 /// beside the submitting thread and outside the submission lock
-/// (`LEONIDA_RELAY=1` or `2`; off by default; not with kept snapshots,
-/// [`keeps`]). `crate::host::relay` says what it does; here it changes
-/// what a copy keeps:
+/// (`LEONIDA_RELAY=0` turns it off, `=1` asks for the first stage; on by
+/// default; not with kept snapshots, [`keeps`]). `crate::host::relay` says
+/// what it does; here it changes what a copy keeps:
 ///
 /// - the ranges shaders may be writing are counted per submission
 ///   ([`Flights`]): a range two flights declared stays closed to refreshes
@@ -1340,8 +1340,8 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// How many snapshot buffers are kept (`LEONIDA_SNAPSHOT_POOL`; `8`: as
-/// before).
+/// How many snapshot buffers are kept (`LEONIDA_SNAPSHOT_POOL`, 1024; `=8`
+/// is the value before).
 ///
 /// A frame gives some 330 ranges of copies in the PC's memory to shaders, and
 /// most are of copies of their own; with two or three frames in the air eight
@@ -1522,7 +1522,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 
 /// Whether the snapshots of a submission's shader-written ranges, and the
 /// compare that finds what the shaders wrote, run on several threads
-/// across ranges (`LEONIDA_WIDE_BACK=1`; off by default).
+/// across ranges (`LEONIDA_WIDE_BACK=0` turns it off; on by default).
 ///
 /// Both ran range by range on the submitting thread, a range on several
 /// threads only if it was 16 MiB or more. The ranges left on the CPU's side
