@@ -93,6 +93,13 @@
       "env": { "LEONIDA_TEXTURE_KEEP": "1" }
     },
     {
+      "name": "bvh-miss",
+      "opt_in": true,
+      "match": {},
+      "measured": "Not measured on Leonida. Ported from VIctory-Neo 0721b91, which measured it on an RTX 4070 Ti SUPER, Windows 10 22H2, release build, Series S, DLSS Quality, open world: plants green again (purple/magenta before), 18.0 vs 18.2 fps average. Opt-in for players who see magenta or purple plants or wet ground outdoors (seen on NVIDIA): ray-tracing node tests miss every node while the structure builder is off; it does nothing with LEONIDA_BVH_BUILDER=1. Light bounced off nearby surfaces is lost, so some dim rooms may be a little darker. Translates the shaders again. See docs/notes/2026-11-30-bvh-miss.md.",
+      "env": { "LEONIDA_BVH_MISS": "1" }
+    },
+    {
       "name": "nvidia-swap",
       "presets": ["proton"],
       "opt_in": true,

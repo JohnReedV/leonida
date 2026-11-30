@@ -117,6 +117,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"LEONIDA_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So is whether node tests miss every node (`LEONIDA_BVH_MISS=1`, never
+        // with `LEONIDA_BVH_BUILDER=1`): what the shader crate decided from
+        // both, not the variable, and only while it is on.
+        if leonida_shader::emit::bvh_miss() {
+            tracing::info!(
+                "LEONIDA_BVH_MISS=1: ray-tracing node tests miss every node and read none"
+            );
+            bytes.extend_from_slice(b"LEONIDA_BVH_MISS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&leonida_shader::emit::shader_opt().to_le_bytes());
         bytes

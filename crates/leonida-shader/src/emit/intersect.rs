@@ -23,7 +23,9 @@
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
-//! box node, 16 for a 16-bit one, 10 for a triangle.
+//! box node, 16 for a 16-bit one, 10 for a triangle. With
+//! [`crate::emit::bvh_miss`] (`LEONIDA_BVH_MISS=1`) it reads none: every node is
+//! missed from its pointer's kind alone.
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
@@ -135,6 +137,22 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if crate::emit::bvh_miss() {
+            // No structures to walk: a box enters no child, any other node is
+            // missed. Nothing is read, and the directory of title memory is not
+            // asked either: a look there for a node no branch reads would
+            // still have the host fetch the page when it has no copy.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
