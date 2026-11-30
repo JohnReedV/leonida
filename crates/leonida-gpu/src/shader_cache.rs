@@ -62,6 +62,7 @@ const KEYED: &[&str] = &[
     "LEONIDA_THREAD_TICKET",
     "LEONIDA_LDS_LOOP_ATOMICS",
     "LEONIDA_LDS_BOUNDS",
+    "LEONIDA_LDS_BOUNDS_EXEMPT",
     // the AMD compiler workarounds (`leonida-shader`'s `emit/amd.rs`)
     "LEONIDA_ANNOTATE_LOCAL",
     "LEONIDA_SIZE_HANDLE",
@@ -149,7 +150,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
+    // (The container's shader hash as the log prints it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        leonida_shader::emit::with_program(&hash[..16], || leonida_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
@@ -531,6 +537,14 @@ mod tests {
             "LEONIDA_NAN_GUARD",
             "LEONIDA_PS_HALVES",
         ] {
+            assert!(KEYED.contains(&name), "{name}");
+        }
+    }
+
+    /// A program kept to its header's shared memory is never served to a run that lists it.
+    #[test]
+    fn the_lds_bounds_switches_are_part_of_the_key() {
+        for name in ["LEONIDA_LDS_BOUNDS", "LEONIDA_LDS_BOUNDS_EXEMPT"] {
             assert!(KEYED.contains(&name), "{name}");
         }
     }
