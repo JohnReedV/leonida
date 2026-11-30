@@ -808,14 +808,18 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if out > 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    out
+    ranges.truncate(out);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -4048,20 +4052,28 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let mut changed_runs: Vec<(usize, usize)> = Vec::new();
+            let (mut run_count, mut run_bytes) = (0u64, 0u64);
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                run_count += runs.len() as u64;
+                run_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                let base_off = lo - start;
+                changed_runs.extend(runs.into_iter().map(|(r, m)| (base_off + r, base_off + r + m)));
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if run_count > 0 {
+                MERGED[1].fetch_add(run_count, Ordering::Relaxed);
+                MERGED[2].fetch_add(run_bytes, Ordering::Relaxed);
+                self.card_changed_runs(changed_runs.into_iter());
             }
             drop(before);
             drop(merging);
@@ -5051,8 +5063,8 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
             size: len as u64,
         });
         Some(shadow)
@@ -5496,8 +5508,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
+                    touched: Default::default(),
+                    me: std::sync::OnceLock::new(),
                     size,
                 };
                 (on_card, Some(card))
@@ -6108,6 +6120,16 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn joined_compacts_overlapping_and_adjacent_ranges_in_place() {
+        assert_eq!(super::joined(vec![]), vec![]);
+        assert_eq!(super::joined(vec![(10, 20)]), vec![(10, 20)]);
+        assert_eq!(
+            super::joined(vec![(30, 40), (10, 20), (20, 25), (15, 22), (40, 50), (60, 70)]),
+            vec![(10, 25), (30, 50), (60, 70)]
+        );
     }
 }
 

@@ -1423,7 +1423,7 @@ impl Staging {
         }
         let tail = (self.layout.first_tail_mip as usize).min(mips.len());
         let there = |from: u64, to: u64| {
-            to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
+            to > from && to <= limit && all_there(self.memory.wrapping_add(from as usize), (to - from) as usize)
         };
         let mut held = 0u32;
         for (level, m) in mips.iter().enumerate().take(tail) {
@@ -1599,7 +1599,7 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        if !committed(self.memory, size) {
+        if !all_there(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -1655,6 +1655,11 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
             });
+        }
+        if crate::watch::soft().is_none() {
+            // Lazy views counted as present by `all_there` must be real before
+            // reading the memory directly.
+            crate::watch::materialize(start, size);
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
@@ -2052,28 +2057,56 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GetLastError,
+    };
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
+    static WS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
+    if WS_UNSUPPORTED.load(Ordering::Relaxed) {
+        let mut byte = [0u8];
+        for page in first..=last {
+            if crate::host::read_into((page * KERNEL_PAGE) as *const u8, &mut byte) {
+                there += 1;
+            } else if all {
+                return (there, of);
+            }
+        }
+        return (there, of);
+    }
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
     let mut page = first;
     while page <= last {
         let n = (last - page + 1).min(info.len());
-        for (i, entry) in info[..n].iter_mut().enumerate() {
-            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
-        }
-        // SAFETY: `n` entries of the size given; our own process.
-        let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
-        } != 0;
+        let asked = if WS_UNSUPPORTED.load(Ordering::Relaxed) {
+            false
+        } else {
+            for (i, entry) in info[..n].iter_mut().enumerate() {
+                entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+            }
+            // SAFETY: `n` entries of the size given; our own process.
+            let ok = unsafe {
+                K32QueryWorkingSetEx(
+                    GetCurrentProcess(),
+                    info.as_mut_ptr().cast(),
+                    (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+                )
+            } != 0;
+            if !ok {
+                // SAFETY: thread-local Win32 error query.
+                let err = unsafe { GetLastError() };
+                if matches!(err, ERROR_CALL_NOT_IMPLEMENTED | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                    WS_UNSUPPORTED.store(true, Ordering::Relaxed);
+                }
+            }
+            ok
+        };
         for (i, entry) in info[..n].iter().enumerate() {
             // Bit 0 of the answer: the page is in the working set.
             // SAFETY: plain data the query filled in.

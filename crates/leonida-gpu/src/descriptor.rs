@@ -874,23 +874,36 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// Makes each dynamic slot `(heap, index, gpu, size)` in `slots` a constant
+/// buffer view of `buffer`, holding `SHADER_HEAPS` once for the batch and
+/// caching the last resolved host heap.
 #[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
+    slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, gpu, size) in slots {
+        let host = match cached {
+            Some((h, host)) if h == heap => host,
+            _ => {
+                let host = heaps
+                    .iter()
+                    .any(|&(_, _, h)| h == heap)
+                    .then(|| {
+                        // SAFETY: registered heaps are live while `SHADER_HEAPS`
+                        // is held for reading (removed under its write lock on drop).
+                        unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+                    })
+                    .flatten();
+                cached = Some((heap, host));
+                host
+            }
+        };
+        if let Some(host) = host {
+            host.constant_at(index, buffer, gpu, size);
+        }
     }
 }
 
