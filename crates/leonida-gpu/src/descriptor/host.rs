@@ -135,9 +135,12 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
-    /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
-    /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
-    /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
+    /// Dynamic slots past `count`: in view heaps [`DYNAMIC`] or more, as
+    /// [`dynamic_slots`] gives them (up to twice as many on a capped host
+    /// heap when `LEONIDA_DYNAMIC_SLOTS` asks, up to four times elsewhere),
+    /// none in sampler heaps. (Upstream falls back to 2^16 on a capped host
+    /// heap; ours keeps at least 2^18 there: 2^16 and 2^17 both ran out in
+    /// this title.)
     dynamic: u32,
     sampler: bool,
     /// Where the raw twins of the title's slots start
@@ -2081,7 +2084,7 @@ impl HostHeap {
                     count,
                     fitted,
                     dynamic = extra,
-                    "host view heap capped at {size} ({fitted} title and {extra} dynamic slots); views past it read a null slot"
+                    "host view heap capped at {size}; views past it read a null slot"
                 );
                 fitted
             };

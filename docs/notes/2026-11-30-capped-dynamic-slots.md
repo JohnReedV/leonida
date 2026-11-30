@@ -29,7 +29,16 @@ Upstream VIctory-NVIDIA now gives 393,216 on that host:
   (the descriptor part of a6f6279b, renamed; its tests, the ambient change and the heap test helper are
   left out). Unset, it gives 2^18 as before, so nothing changes by default. Uncapped hosts and heaps
   with no null slot behave as before.
-- The warning for a capped heap names how many title and dynamic slots it holds.
+- Three other parts of a6f6279b's `dynamic_slots_for` are left out, so that nothing changes while the
+  switch is unset:
+  - Unset on a capped host, upstream gives the slots the title's count leaves spare (null slot minus
+    count, even, up to 524,288), at least 2^18. Leonida gives 2^18. This title's count (1,245,184, per
+    a9632bc8) leaves none spare, so here both give 2^18.
+  - With no null slot, upstream takes the switch between 2^18 and four times that. Leonida keeps 2^18.
+  - Upstream warns once when the switch asks for more than the cap. Leonida clamps without that warning;
+    the capped-heap warning below gives the dynamic count it ended up with.
+- The warning for a capped heap carries how many title (`fitted`) and dynamic (`dynamic`) slots it
+  holds.
 - A new opt-in profile, `nvidia-dynamic-slots` (vendor nvidia), sets `LEONIDA_DYNAMIC_SLOTS=393216`,
   d7c2d8a7's figure.
 
