@@ -68,6 +68,9 @@
 
 pub(crate) mod geometry;
 
+#[cfg(test)]
+mod copy_tests;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -214,6 +217,36 @@ struct Stats {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// A shader result in an address window can have a different host copy from
+/// the title buffer containing it. Copies must read the window the shader wrote.
+pub(crate) fn written_window(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // LEONIDA_BVH_COPIES=1 preserves GPU ordering when address-based builder
+    // results feed ordinary copies. Off by default while R-1 is validated.
+    if !crate::switch::on("LEONIDA_BVH_COPIES") || len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    let held = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = held.as_ref()?;
+    let n = memory.copy_of(address / PAGE)?;
+    let shadow = memory.copies.get(n)?;
+    let (start, size) = shadow.span();
+    if !shadow.written() || shadow.in_place() || address < start || end > start.checked_add(size)? {
+        return None;
+    }
+    for page in address / PAGE..=(end - 1) / PAGE {
+        if memory.copy_of(page) != Some(n) || memory.pages.contains_key(&page) {
+            return None;
+        }
+        // SAFETY: copy_of checked that this is an entry of the live directory.
+        let offset = unsafe { memory.entry(page).add(1).read() };
+        if u64::from(offset) != (page * PAGE).checked_sub(start)? {
+            return None;
+        }
+    }
+    Some(shadow.clone())
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {

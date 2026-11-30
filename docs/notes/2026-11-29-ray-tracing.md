@@ -228,3 +228,24 @@ inputs, compressed metadata before the vertex address, and vertex and index
 data spanning multiple pages. All four memory tests pass on the RTX 5090.
 Runtime verification of this change is in progress. Final FPS measurement
 remains deferred until correctness validation is complete.
+
+## Copies of address-based results
+
+Small builder outputs can live in a 64 KiB address window distinct from the
+ordinary buffer copy of the same title memory. An ordinary copy did not find
+that window, so it could copy the CPU's old value at submission before the
+GPU wrote the new result. A CPU destination with no host buffer also took
+that path. Waiting for the submission afterward cannot repair this ordering.
+
+`LEONIDA_BVH_COPIES=1` reads GPU-written address windows in ordinary buffer
+copies and creates a host destination when needed, keeping the copy in GPU
+command order and landing its result before completion is reported. The
+lookup requires the entire range to map contiguously to the same window;
+arena mappings are excluded. This switch is off by default.
+
+An authored RTX 5090 / NVIDIA 580.173.02 regression wrote 36,864 on the GPU
+after uploading 256, then copied the result in the same command list. Before
+the fix the destination was 256. With the fix it is 36,864 for an existing
+host buffer, a registered buffer with no host copy, and ordinary CPU memory.
+The adjacent sentinel remains unchanged in each case. Gameplay correctness
+validation is still in progress; this is not an FPS measurement.
