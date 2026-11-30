@@ -21,6 +21,7 @@ const SPECIAL: [u32; 6] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Store {
     Computed,
+    MaskedLoad,
     Literal(u32),
     Runtime,
 }
@@ -72,7 +73,14 @@ fn native_program_for(input_kind: ResourceType, store: Store) -> NativeProgram {
         0x8003_0A03, // buffer_store_dword v10, v3, s[12:15], 0 offen
         0xBF81_0000, // s_endpgm
     ];
-    let code = if store == Store::Computed {
+    let code = if store == Store::MaskedLoad {
+        let mut code = words[..8].to_vec();
+        code.extend([0x7E14_02FF, 0x1234_5678, 0x7DA4_0080]); // v10; EXEC = (v0 == 0)
+        code.extend_from_slice(&words[8..10]); // masked image_load
+        code.push(0xBEFE_03C1); // restore EXEC before storing every lane's result
+        code.extend_from_slice(&words[10..]);
+        code
+    } else if store == Store::Computed {
         words.to_vec()
     } else {
         let mut code = words[..10].to_vec();
@@ -89,7 +97,7 @@ fn native_program_for(input_kind: ResourceType, store: Store) -> NativeProgram {
                     0xBF8C_3F70, // s_waitcnt vmcnt(0) before using the runtime word
                 ]);
             }
-            Store::Computed => unreachable!(),
+            Store::Computed | Store::MaskedLoad => unreachable!(),
         }
         code.extend_from_slice(&words[22..27]); // replicate v24 and store the volume
         code.extend_from_slice(&words[32..]); // independent image-load result into raw output
@@ -183,7 +191,7 @@ fn validated_volume_shaders() -> Vec<(Store, [emit::HostShader; 2])> {
             .display()
     );
 
-    let programs: Vec<_> = [Store::Computed, Store::Runtime]
+    let programs: Vec<_> = [Store::Computed, Store::MaskedLoad, Store::Runtime]
         .into_iter()
         .chain(SPECIAL.into_iter().map(Store::Literal))
         .map(|store| {
@@ -214,7 +222,7 @@ fn sdk_validates_all_integer_volume_variants() {
         eprintln!("skipped: set LEONIDA_DXIL_VALIDATOR to the SDK dxil.dll");
         return;
     }
-    assert_eq!(validated_volume_shaders().len(), 8);
+    assert_eq!(validated_volume_shaders().len(), 9);
 }
 
 #[test]

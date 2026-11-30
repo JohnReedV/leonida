@@ -436,7 +436,7 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        let r = if typed {
+        let (name, opcode, args) = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
             }
@@ -445,30 +445,15 @@ impl Lower<'_> {
             }
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            ("bufferLoad.f32", 68, vec![h, index, iu])
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
-            match index {
-                // A raw buffer (stride 1) read by index: the index is the byte.
+            let args = match index {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, byte, iu, mask, align],
-                    )
+                    vec![h, byte, iu, mask, align]
                 }
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
@@ -476,31 +461,31 @@ impl Lower<'_> {
                         return Err("a structured buffer of unknown stride");
                     }
                     let h = self.handle(site, src, false, (12 | u, stride))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, index, off, mask, align],
-                    )
+                    vec![h, index, off, mask, align]
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, off, iu, mask, align],
-                    )
+                    vec![h, off, iu, mask, align]
                 }
-            }
+            };
+            ("rawBufferLoad.f32", 139, args)
+        };
+        // Resolve descriptors before diverging: lane selection can need group barriers.
+        let at = self.begin_guarded(if self.buffer_load_guards { guard } else { None });
+        let r = self.s.op(self.cur, name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args);
+        let guarded_channels = if at.is_some() {
+            let zero = self.s.m.f32(0);
+            let pairs: Vec<_> = (0..count)
+                .map(|k| (self.s.m.extract(self.cur, r, k), zero))
+                .collect();
+            Some(self.end_guarded(at, &pairs))
+        } else {
+            None
         };
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
+        let c = self.cur;
         if d16 {
             // Two f16 channels per VGPR (an odd last high half 0); the low
             // 16 bits of an integer view's (see the stores above).
@@ -510,7 +495,10 @@ impl Lower<'_> {
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(c, r, ch);
+                    let f = match &guarded_channels {
+                        Some(xs) => xs[ch as usize],
+                        None => self.s.m.extract(c, r, ch),
+                    };
                     let mut h = self
                         .s
                         .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
@@ -533,7 +521,10 @@ impl Lower<'_> {
             return Ok(());
         }
         for k in 0..count {
-            let x = self.s.m.extract(c, r, k);
+            let x = match &guarded_channels {
+                Some(xs) => xs[k as usize],
+                None => self.s.m.extract(c, r, k),
+            };
             let x = self.as_int(x);
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }

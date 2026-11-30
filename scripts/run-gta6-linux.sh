@@ -149,11 +149,11 @@ for path in "$game_dir" "$proton_dir" "$compiler" "$exe" "$config" "$vkd3d_dir" 
     [[ "$path" != *:* ]] || fail "colon in path is unsupported by Flatpak/Wine: $path"
 done
 
-for subdir in prefix cache data gpu-cache gpu-logs; do
+for subdir in prefix cache data gpu-cache gpu-logs gpu-cache/nvidia; do
     [[ ! -L "$state_dir/$subdir" ]] || fail "$subdir directory must not be a symlink"
 done
 mkdir -p -- "$state_dir/prefix" "$state_dir/cache" "$state_dir/data" \
-    "$state_dir/gpu-cache" "$state_dir/gpu-logs"
+    "$state_dir/gpu-cache/nvidia" "$state_dir/gpu-logs"
 [[ ! -L "$state_dir/prefix" ]] || fail 'Wine prefix must not be a symlink'
 exec 9>"$state_dir/.launch.lock"
 flock -n 9 || fail "another run is using $state_dir"
@@ -172,6 +172,10 @@ flatpak_args=(
     "--env=DXVK_LOG_PATH=$state_dir/gpu-logs"
     "--env=DXVK_STATE_CACHE_PATH=$state_dir/gpu-cache"
     "--env=VKD3D_SHADER_CACHE_PATH=$state_dir/gpu-cache"
+    # vkd3d's cached shader identifiers need the driver's matching binaries.
+    # Keep those with this state, away from Steam's shared, capacity-limited cache.
+    "--env=__GL_SHADER_DISK_CACHE_PATH=$state_dir/gpu-cache/nvidia"
+    "--env=__GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-10737418240}"
 )
 config_args=()
 if [[ -n "$config" ]]; then

@@ -64,7 +64,7 @@ impl Lower<'_> {
         Ok(self.user_at(word))
     }
 
-    /// The class is uniform, but EXEC can still disable individual stores. Both paths use
+    /// The class is uniform, but EXEC can still disable individual accesses. Both paths use
     /// the original coordinates and descriptor index; only one memory access executes.
     pub(super) fn classified_image(
         &mut self,
@@ -106,11 +106,9 @@ impl Lower<'_> {
         } else {
             (iu, Vec::new())
         };
-        let guarded = if store {
-            self.begin_guarded(guard)
-        } else {
-            None
-        };
+        // Inactive lanes may not have a valid descriptor. Resolve the handles before
+        // diverging (their calculation can use group barriers), but guard reads too.
+        let guarded = self.begin_guarded(guard);
         let (int_block, float_block, join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
@@ -183,6 +181,8 @@ impl Lower<'_> {
                 .m
                 .set_phi(result, vec![(ix, int_block), (fx, float_block)]);
             self.cur = join;
+            let zero = self.s.m.i32(0);
+            let result = self.end_guarded(guarded, &[(result, zero)])[0];
             self.write(inst, Reg::V(reg), result, guard);
         }
         Ok(())
@@ -354,6 +354,38 @@ mod tests {
             "unexpected validator error: {error}"
         );
         eprintln!("SDK rejected the authored incomplete typed store mask");
+    }
+
+    #[test]
+    fn both_load_branches_remain_inside_the_original_exec_guard() {
+        let mut native = program();
+        let words: Vec<_> = native
+            .code
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let mut guarded = words[..5].to_vec();
+        guarded.extend([0x7E14_0287, 0x7DA4_0080]); // v10 = 7; EXEC = (v0 == 0)
+        guarded.extend_from_slice(&words[5..7]); // image_load
+        guarded.push(0xBEFE_03C1); // restore EXEC
+        guarded.extend_from_slice(&words[7..]);
+        native.code = guarded.into_iter().flat_map(u32::to_le_bytes).collect();
+        with_parts(&native, |parts| {
+            let bad = HashMap::new();
+            let mut lower = Lower::new(parts, &bad);
+            lower.uint_images = true;
+            lower.body(false).unwrap_or_else(|e| match e {
+                Stop::Fail(e) => panic!("EXEC load program: {e}"),
+                Stop::Retry(_, why) => panic!("EXEC load retry: {why}"),
+            });
+            let check = |m: &super::super::super::bitcode::Module| {
+                super::super::super::bitcode::execute::check_image_classes(m, 1, 1);
+                super::super::super::bitcode::execute::check_image_load_exec_guard(m);
+            };
+            check(&lower.s.m);
+            lower.s.m.optimise(super::super::super::bitcode::opt::ALL);
+            check(&lower.s.m);
+        });
     }
 
     #[test]

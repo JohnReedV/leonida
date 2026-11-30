@@ -140,24 +140,58 @@ pub(crate) fn table_index(m: &Module, value: V, table_word: u32) -> u32 {
 }
 
 pub(crate) fn check_image_store_exec_guard(m: &Module) {
-    let store_block = m
+    check_image_access_exec_guard(m, "dx.op.textureStore.i32");
+}
+
+pub(crate) fn check_image_load_exec_guard(m: &Module) {
+    check_image_access_exec_guard(m, "dx.op.textureLoad.i32");
+}
+
+fn check_image_access_exec_guard(m: &Module, operation: &str) {
+    let access_block = m
         .blocks
         .iter()
         .position(|b| {
             b.body.iter().any(|&id| {
                 matches!(&m.insts[id as usize].op, Op::Call(f, _)
-            if m.funcs[*f as usize].name == "dx.op.textureStore.i32")
+            if m.funcs[*f as usize].name == operation)
             })
         })
         .unwrap();
     let class_block = m
         .blocks
         .iter()
-        .position(|b| matches!(b.term, Some(Term::CondBr(_, yes, _)) if yes == store_block))
+        .position(|b| matches!(b.term, Some(Term::CondBr(_, yes, _)) if yes == access_block))
         .unwrap();
     assert!(
         m.blocks.iter().any(|b| matches!(b.term,
-        Some(Term::CondBr(_, yes, no)) if yes == class_block && no != store_block)),
+        Some(Term::CondBr(_, yes, no)) if yes == class_block && no != access_block)),
         "the numeric class branch must remain inside the original EXEC branch"
     );
+}
+
+/// A masked lane may have no buffer descriptor: suppress the access itself.
+pub(crate) fn check_buffer_load_guards(m: &Module) {
+    let mut reads = 0;
+    for (index, block) in m.blocks.iter().enumerate() {
+        for &id in &block.body {
+            let Op::Call(f, _) = &m.insts[id as usize].op else {
+                continue;
+            };
+            if !matches!(
+                m.funcs[*f as usize].name.as_str(),
+                "dx.op.bufferLoad.f32" | "dx.op.rawBufferLoad.f32"
+            ) {
+                continue;
+            }
+            reads += 1;
+            assert!(
+                m.blocks.iter().any(|b| matches!(b.term,
+                    Some(Term::CondBr(_, yes, no)) if yes == index && no != index)),
+                "buffer read must execute only in active lanes"
+            );
+        }
+    }
+    assert_eq!(reads, 1);
+    check_phis(m);
 }
