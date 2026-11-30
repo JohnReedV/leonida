@@ -49,7 +49,7 @@ fn apply(plan: &Plan) {
         // resolver rejects NULs and invalid variable names before this point.
         unsafe { std::env::set_var(key, value) };
     }
-    leonida_core::graphics::note_applied(plan.to_apply().map(|(key, _)| key));
+    leonida_core::graphics::note_applied(plan);
 }
 
 #[cfg(not(windows))]

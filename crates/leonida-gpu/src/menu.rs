@@ -645,9 +645,12 @@ pub fn input(pressed: &[u8]) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
-    let running = Running::now();
+    // Worked out at the first key the open menu takes: with it closed, a poll
+    // costs no more than the lock.
+    let known = std::cell::OnceCell::new();
+    let running = || known.get_or_init(Running::now);
     for &vk in pressed {
-        let count = |tab: usize| rows(TABS[tab], &running).len();
+        let count = |tab: usize| rows(TABS[tab], running()).len();
         match step(&mut state.nav, vk, count) {
             Do::Nothing => {}
             Do::Opened => tracing::info!("settings menu opened (F1)"),
@@ -662,7 +665,7 @@ pub fn input(pressed: &[u8]) -> bool {
                 tracing::info!(shown = !on, "performance panel (F3)");
             }
             Do::Change(how) => {
-                if let Some(s) = rows(TABS[state.nav.tab], &running).get(state.nav.row) {
+                if let Some(s) = rows(TABS[state.nav.tab], running()).get(state.nav.row) {
                     change(s, how);
                 }
             }

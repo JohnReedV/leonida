@@ -540,10 +540,13 @@ fn idle_of(f: &Facts) -> Option<FramegenIdle> {
     if f.files_missing {
         return Some(DlssFilesMissing);
     }
-    if f.dlss_fg_asked {
+    // On a card without DLSS Frame Generation, FSR 3 asked beside it is what would run, so its
+    // reason is the one to fix.
+    let dlss_fg_card = dlss_framegen_card(&f.adapter);
+    if f.dlss_fg_asked && (dlss_fg_card || !f.fsr_asked) {
         return Some(if f.no_line {
             NoLine
-        } else if !dlss_framegen_card(&f.adapter) {
+        } else if !dlss_fg_card {
             NotThisCard
         } else {
             Refused

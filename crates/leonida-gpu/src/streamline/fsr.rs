@@ -970,14 +970,18 @@ mod tests {
         let mut no_line = facts(true, false, false, false);
         (no_line.no_line, no_line.adapter) = (true, "NVIDIA GeForce RTX 4070".into());
         assert_eq!(idle_of(&no_line), Some(NoLine));
-        assert_eq!(
-            idle_of(&facts(true, false, false, false)),
-            Some(NotThisCard),
-            "an RTX 3080"
-        );
+        let mut not_card = facts(true, false, false, false);
+        not_card.fsr_asked = false;
+        assert_eq!(idle_of(&not_card), Some(NotThisCard), "an RTX 3080");
         let mut refused = facts(true, false, false, false);
         refused.adapter = "NVIDIA GeForce RTX 4080".into();
         assert_eq!(idle_of(&refused), Some(Refused));
+        // Both asked: on an RTX 3080 FSR 3 would run, so its reason is the one to fix.
+        assert_eq!(idle_of(&facts(true, false, false, false)), Some(FsrFilesMissing));
+        assert_eq!(idle_of(&facts(false, false, false, false)), Some(NoDlssUpscaling));
+        let mut no_line_fsr = facts(true, false, false, false);
+        no_line_fsr.no_line = true;
+        assert_eq!(idle_of(&no_line_fsr), Some(FsrFilesMissing));
         // FSR 3 alone.
         let mut fsr = facts(false, false, false, false);
         fsr.dlss_fg_asked = false;

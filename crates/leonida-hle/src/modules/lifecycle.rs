@@ -535,11 +535,7 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
-        // What this start set from its plan: the new process works its plan
-        // out again, reading what the F1 menu saved since.
-        for name in leonida_core::graphics::applied() {
-            command.env_remove(name);
-        }
+        leonida_core::graphics::leave_out_applied(&mut command);
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }

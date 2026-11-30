@@ -44,13 +44,17 @@ Where it did not hold:
   launcher's unreleased `feat/game-settings-sync` branch (dbf174d, 6f0988a) moves the switches
   leonida.exe lists into the shared file and stops sending them, and marks an extra line that
   would win; it is based on launcher 0.3.0 and has to be brought onto 0.4.0 before a release.
-  The game now says so in the row's help (above).
+  It stopped sending them only once its window had asked leonida.exe for that list, so a Play
+  pressed before then sent them all again. The launcher branch `fix/f1-settings-kept`, on top of
+  it, makes Play ask for the list first (once per build, cached after that). The game now says so
+  in the row's help (above).
 - **A relaunch kept the first start's values.** When the title relaunches itself
   (`XLaunchNewGame`), the new process inherited everything `graphics::apply` had set, took it for
   variables set by hand, and kept the first start's values over what the menu saved since.
   `apply` now notes what it set (`graphics::note_applied`) and `lifecycle::relaunch` leaves those
-  out, so the new process works its plan out again from the file. Test:
-  `a_relaunch_reads_what_the_menu_saved_since_the_start`.
+  out (`graphics::leave_out_applied`), so the new process works its plan out again from the file.
+  Test: `a_relaunch_reads_what_the_menu_saved_since_the_start`, which builds the relaunch's
+  command with the same function.
 - **Ways out that wrote nothing.** Closing the window (X, Alt+F4) already saved. The title's own
   quit (the CRT's `exit`) and the console ending the game (Ctrl+C, or its window closed)
   did not, so a change in the last 1.5 s before them was lost; both save now. A crash, an abort or

@@ -151,19 +151,28 @@ impl Plan {
 /// What [`note_applied`] noted.
 static APPLIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Notes the variables this start put into its environment from its plan
+/// Notes the variables this start put into its environment from `plan`
 /// ([`Plan::to_apply`]). A process it starts again (the title relaunching
 /// itself) must not inherit them: it would take them for variables set by
 /// hand, which beat the settings file, and keep this start's values over what
 /// the F1 menu saved since.
-pub fn note_applied<'a>(names: impl IntoIterator<Item = &'a String>) {
+pub fn note_applied(plan: &Plan) {
     let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
-    applied.extend(names.into_iter().cloned());
+    applied.extend(plan.to_apply().map(|(name, _)| name.clone()));
 }
 
-/// The variables [`note_applied`] noted, for a relaunch to leave out.
+/// The variables [`note_applied`] noted.
 pub fn applied() -> Vec<String> {
     APPLIED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Leaves what [`note_applied`] noted out of the environment `command` passes
+/// on: the process it starts works its plan out again, reading what the F1
+/// menu saved since.
+pub fn leave_out_applied(command: &mut std::process::Command) {
+    for name in applied() {
+        command.env_remove(name);
+    }
 }
 
 /// Runtime switches profiles may supply. Paths, selection and early initialization
@@ -705,17 +714,26 @@ mod tests {
             "set by hand"
         );
         assert_eq!(started["LEONIDA_MOUSE_SENS"], "1.5");
-        note_applied(plan.to_apply().map(|(k, _)| k));
-        let left_out = applied();
+        note_applied(&plan);
         // The F1 menu saves another sensitivity, then the title relaunches.
         let saved = env(&[("LEONIDA_MOUSE_SENS", "2")]);
         // Inherited whole, the start's value would pass for one set by hand.
         let stale = resolve_with_saved(&settings, gpu(), &started, &saved, None).unwrap();
         assert_eq!(stale.settings["LEONIDA_MOUSE_SENS"], "1.5");
-        // Without what the start applied, the file's newer value wins and
-        // what was set by hand stays.
+        // The relaunch's command, as `lifecycle::relaunch` builds it: without
+        // what the start applied, the file's newer value wins and what was set
+        // by hand stays.
+        let mut command = std::process::Command::new("leonida");
+        leave_out_applied(&mut command);
         let mut relaunched = started.clone();
-        relaunched.retain(|k, _| !left_out.contains(k));
+        for (name, value) in command.get_envs() {
+            let name = name.to_string_lossy().into_owned();
+            match value {
+                Some(value) => relaunched.insert(name, value.to_string_lossy().into_owned()),
+                None => relaunched.remove(&name),
+            };
+        }
+        assert!(!relaunched.contains_key("LEONIDA_MOUSE_SENS"));
         let plan = resolve_with_saved(&settings, gpu(), &relaunched, &saved, None).unwrap();
         assert_eq!(plan.settings["LEONIDA_MOUSE_SENS"], "2");
         assert_eq!(plan.sources["LEONIDA_MOUSE_SENS"], "settings");
