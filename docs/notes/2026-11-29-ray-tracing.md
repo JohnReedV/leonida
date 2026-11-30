@@ -16,3 +16,69 @@ New behavior will remain behind an off-by-default switch during validation.
 Tests use authored inputs. All game inputs, logs, captures and converted
 shaders remain outside the repository. No performance or lighting improvement
 is claimed yet. Investigation and implementation are AI-assisted.
+
+## Descriptor addresses
+
+`LEONIDA_VIEW_ADDRS=1` appends two address words per slot to the existing
+descriptor metadata buffer. A computed resource-heap descriptor load can
+then obtain the same byte address as a fixed descriptor-table load. The host
+writes both halves when a slot changes, including null and replacement views;
+an out-of-range shader index reads zero. Off by default: the original 8 MiB
+metadata allocation becomes 24 MiB per resource heap only when requested.
+
+The SDK acceleration-structure location is already decoded correctly on
+this base revision. An authored test now checks its union offset and byte
+units independently of the decoder. Authored GPU tests exercise dynamic
+selection, both address halves, the last slot, nulls and out-of-range indices.
+Host tests cover clearing and reusing a descriptor slot in both switch modes.
+
+On an RTX 5090, NVIDIA 580.173.02, i9-14900KS, 64 GB, Pop!_OS 22.04 and
+Proton 11.0, the address shader passed validation and GPU readback; all 12
+host tests selected by `address` passed. With strict wave lowering on this
+32-lane host, the private traversal corpus emits 58/64 shaders with the switch
+off and 61/64 with it on. The 58 common outputs are byte-identical. The three
+remaining failures concern wave control (two wave64 programs and one wave32
+program). These are compiler checks, not lighting or frame-rate measurements.
+
+## Builder startup investigation
+
+All 52 programs in the private builder library translate, validate and create
+host pipelines on the same card. A diagnostic game launch created all 53
+builder pipelines requested at runtime, but its first scene transition spent
+about 30 seconds compiling them serially on a title thread. The title's
+watchdog then terminated the run. The builder's all-or-none gate must remain;
+compilation needs to start on the existing workers before that first dispatch.
+The diagnostic used the Proton profile at 3840x2160 with builder quarantine
+enabled and the ambient-light substitute disabled. It is not a valid FPS
+sample or evidence that ray-traced lighting works.
+
+With the builder enabled, pipeline creation now queues its stages on the
+existing compilation workers during loading. The first dispatch still waits
+for every stage and checks every result. The all-or-none gate and quarantine
+are unchanged. All 15 pipeline-worker tests pass, including a new test that
+checks early scheduling, completed failure and omitted stages.
+
+Two subsequent diagnostic launches reached 80 world frames without a crash
+or device loss, first with quarantine and then with normal builder readback.
+The latter returned nonzero builder size results to title memory. These used
+warmed caches and the descriptor change, before the exact traversal changes
+below. Neither establishes correct lighting or cold-start reliability.
+
+## Exact traversal waves
+
+`LEONIDA_RT_WAVES=1` requires exact wave64 lowering for traversal programs
+and permits the existing whole-wave control-flow transformation for them.
+Other wave64 programs retain their existing retry policy. The switch is off
+by default and respects an explicit `LEONIDA_WAVE_WIDE=0`.
+
+For complete wave32 compute groups, numeric lane masks can include inactive
+lanes. Their producers must execute with all lanes present: reconvergence at
+a later join cannot recover mask bits lost along divergent incoming paths.
+The compiler checks those producers, including phi inputs, and requests the
+existing control-flow transformation when necessary. Partial waves retain
+the previous refusal because their absent lanes cannot supply those bits.
+
+An authored GPU regression checks complementary masks with and without an
+empty-path branch at five lane counts. All 14 wave-control GPU tests pass on
+the hardware above. With both new switches, the private traversal corpus
+emits 64/64 programs. End-to-end lighting and FPS remain unverified.

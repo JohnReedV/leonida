@@ -433,6 +433,8 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
+    /// Full-lane blocks for numeric wave32 masks, without an exchange buffer.
+    mask_lanes: Option<Vec<bool>>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
@@ -2183,6 +2185,9 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
+            mask_lanes: (super::rt_waves_on() && !x.native.wave64)
+                .then(|| all_lane_blocks(x.st))
+                .flatten(),
             def_block: p
                 .blocks
                 .iter()
@@ -3552,6 +3557,9 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root == RootType::ResourceHeap && super::view_addrs_on() && a.offset % 32 == 0 {
+            return self.heap_view_address(site);
+        }
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
             return None;
         }
@@ -4000,9 +4008,59 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        // A full wave32 group needs no exchange. Its inactive EXEC bits
+        // still exist in host lanes, so a whole-wave ballot can preserve
+        // them too. A partial wave cannot reconstruct its absent lanes.
+        let full_wave32 = super::rt_waves_on()
+            && !self.x.native.wave64
+            && matches!(self.x.native.io, StageIo::Cs(cs)
+                if cs.threads.iter().product::<u32>().is_multiple_of(32));
+        if full_wave32 && !self.x.st.active.contains(&lo) {
+            // The numeric-phi path can fall back to balloting the joined
+            // mask after an incoming scalar was refused. Reconvergence at
+            // that join does not recover bits lost on its per-lane paths.
+            let mut pending = vec![lo];
+            let mut seen = HashSet::new();
+            let mut divergent = false;
+            while let Some(value) = pending.pop() {
+                if !seen.insert(value) {
+                    continue;
+                }
+                let Some(&b) = self.def_block.get(&value) else {
+                    continue;
+                };
+                if !self.mask_lanes.as_ref().is_some_and(|all| all[b]) {
+                    need(b);
+                    divergent = true;
+                }
+                let block = &self.x.p.blocks[b];
+                if let Some(phi) = block.phis.iter().find(|phi| phi.value == value) {
+                    pending.extend(phi.args.iter().copied());
+                } else if let Some(inst) = block
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.iter().any(|w| w.1 == value))
+                {
+                    pending.extend(inst.reads.iter().filter_map(|&(_, value)| {
+                        self.x.st.masks.contains_key(&value).then_some(value)
+                    }));
+                }
+            }
+            if divergent {
+                return Err(MASK_ELSEWHERE);
+            }
+        }
+        let whole = (self.exchange.is_some() || full_wave32)
+            && !self.local
+            && made.is_none_or(|b| {
+                if full_wave32 {
+                    self.mask_lanes.as_ref().is_some_and(|all| all[b])
+                } else {
+                    self.all_lanes(b)
+                }
+            });
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if (self.exchange.is_some() || full_wave32) && !self.local {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);

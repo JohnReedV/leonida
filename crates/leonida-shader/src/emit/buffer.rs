@@ -3,6 +3,42 @@
 use super::*;
 
 impl Lower<'_> {
+    /// The selected descriptor's address from the host's existing stride
+    /// buffer. Invalid indices give zero rather than another slot's address.
+    pub(super) fn heap_view_address(&mut self, site: Site) -> Option<(V, V)> {
+        use crate::emit::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES};
+        let slot = self.heap_index(site, 0, false).ok()?;
+        let c = self.cur;
+        let count = self.s.m.i32(SLOT_STRIDES_COUNT);
+        let valid = self.s.m.cmp(c, pred::IULT, slot, count);
+        let zero = self.s.m.i32(0);
+        let slot = self.s.m.select(c, valid, slot, zero);
+        let shift = self.s.m.i32(3);
+        let offset = self.s.m.bin(c, Bin::Shl, slot, shift);
+        let start = self.s.m.i32(SLOT_VIEW_ADDRESSES * 4);
+        let offset = self.s.m.bin(c, Bin::Add, start, offset);
+        let h = self.s.root_srv_handle(SLOT_STRIDES);
+        let unused = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(3);
+        let align = self.s.m.i32(4);
+        let words = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, offset, unused, mask, align],
+        );
+        let lo = self.s.m.extract(c, words, 0);
+        let hi = self.s.m.extract(c, words, 1);
+        let lo = self.as_int(lo);
+        let hi = self.as_int(hi);
+        Some((
+            self.s.m.select(c, valid, lo, zero),
+            self.s.m.select(c, valid, hi, zero),
+        ))
+    }
+
     pub(super) fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {

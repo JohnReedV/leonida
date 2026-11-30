@@ -118,6 +118,24 @@ mod wave64_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
+
+/// `LEONIDA_RT_WAVES=1` enables exact whole-wave traversal retries and
+/// numeric masks that include inactive lanes of a complete compute wave.
+/// Off by default while end-to-end ray tracing is being validated. Other
+/// wave64 shaders keep their existing retry policy.
+fn rt_waves_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_WAVES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_RT_WAVES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RT_WAVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
@@ -125,6 +143,7 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_pixel_wave, set_host_rdna};
 pub use rect::rect_list_gs;
+pub use shader::{SLOT_VIEW_ADDRESSES, view_addrs_on};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
@@ -633,7 +652,15 @@ fn emit_once(
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `LEONIDA_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("LEONIDA_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        let trace_wide = rt_waves_on()
+            && p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(
+                    i.name(),
+                    "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+                )
+            });
+        let strict =
+            trace_wide || std::env::var_os("LEONIDA_WAVE_LOCAL").is_some_and(|v| v == "idiom");
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -724,7 +751,7 @@ fn emit_once(
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || trace_wide, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -821,7 +848,8 @@ fn emit_once(
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
+                && (what == lower::LANE_MASK
+                    || rt_waves_on() && !native.wave64 && what == lower::MASK_ELSEWHERE)
                 && std::env::var_os("LEONIDA_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("LEONIDA_WAVE_WHY").is_some(), false, false);

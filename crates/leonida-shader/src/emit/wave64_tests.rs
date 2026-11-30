@@ -14,6 +14,60 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+#[test]
+fn an_inactive_lane_mask_keeps_its_bits_in_a_wave32_scalar() {
+    for skip_empty in [false, true] {
+        let mut words = vec![
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xBE94_0380, // s_mov_b32 s20, 0
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        ];
+        if skip_empty {
+            words.push(0xBF88_0001); // s_cbranch_execz past the scalar operation
+        }
+        words.extend([
+            0xBE94_077E, // s_not_b32 s20, exec_lo
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E0A_0214, // v_mov_b32 v5, s20
+            0xBEFE_030D, // s_mov_b32 exec_lo, s13
+            0x7DA4_009F, // v_cmpx_eq_u32 exec_lo, 31, v0
+            0xE070_0000,
+            0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0
+        ]);
+        let native = native_of(&words, false, 32);
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let container = crate::Container::parse(&bytes).unwrap();
+        let was = super::TEST_RT_WAVES.replace(Some(false));
+        assert!(super::emit(&container, &native, &p, &st, &io, &res).is_err());
+        super::TEST_RT_WAVES.set(Some(true));
+        let translated = super::emit(&container, &native, &p, &st, &io, &res);
+        super::TEST_RT_WAVES.set(was);
+        let shader = translated.unwrap();
+        let mut validator =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator");
+        validator.validate(&mut shader.dxil.clone()).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for below in [0u32, 1, 10, 31, 32] {
+            let active = if below == 32 {
+                u32::MAX
+            } else {
+                (1u32 << below) - 1
+            };
+            let expected = if skip_empty && below == 0 { 0 } else { !active };
+            let got = on_the_card(&shader, [below, 0]).expect("SM 6.6 device");
+            assert_eq!(got, expected, "below {below}, skip empty {skip_empty}");
+        }
+    }
+}
+
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.

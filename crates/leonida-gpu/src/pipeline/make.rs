@@ -397,6 +397,15 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// Prepare a required stage during loading. Unlike a speculative library
+/// entry, it must not wait behind the cold early queue: its first dispatch
+/// needs every stage of its group. `now` still checks the completed result.
+pub(crate) fn prepare_required(p: &Arc<Pending>) {
+    if p.left_out.is_none() {
+        start(p, REQUESTED);
+    }
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
@@ -732,6 +741,23 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_pipelines_start_before_their_first_dispatch() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        prepare_required(&p);
+        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(!p.used.load(Ordering::Relaxed));
+        assert!(!now(&p)); // No shader: a completed failure, not a pending stage.
+        assert!(matches!(p.made.get(), Some(None)));
+
+        let mut omitted = Pending::new(Vec::new(), None);
+        omitted.left_out = Some("authored omitted stage");
+        let omitted = Arc::new(omitted);
+        prepare_required(&omitted);
+        assert_eq!(omitted.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(omitted.made.get().is_none());
+    }
 
     /// Made-up names: none of the title's are in this code.
     #[test]
