@@ -66,6 +66,8 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
+pub(crate) mod geometry;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -931,6 +933,14 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Addresses and constants bound for one dispatch or draw.
+pub(crate) struct Inputs<'a> {
+    pub addresses: &'a [u64],
+    pub written: &'a [u64],
+    pub constants: &'a [u32],
+    pub geometry: &'a [u64],
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -940,12 +950,11 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
-    addresses: &[u64],
-    written: &[u64],
-    constants: &[u32],
+    inputs: Inputs<'_>,
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let Inputs { addresses, written, constants, geometry } = inputs;
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
@@ -996,6 +1005,12 @@ pub(crate) fn ready(
             if named(1, at) {
                 m.ready(at, 1);
             }
+        }
+    }
+    for &at in geometry {
+        if !m.geometry(at) {
+            tracing::warn!("builder geometry inputs could not be prepared; dispatch withheld");
+            return None;
         }
     }
     let mut came = [held(m) - before, 0, 0, 0];

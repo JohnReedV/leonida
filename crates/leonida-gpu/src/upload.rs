@@ -24,6 +24,8 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// Requested bytes per live allocation, excluding the rounded block padding.
+    lengths: std::collections::BTreeMap<usize, usize>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -250,13 +252,18 @@ impl Upload {
                 };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena {
+                    at,
+                    taken: vec![false; blocks],
+                    lengths: Default::default(),
+                });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
         let at = arena.at + first * BLOCK;
+        arena.lengths.insert(at, len);
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
         Some(Upload(Kind::Low(at, len)))
@@ -277,8 +284,19 @@ impl Drop for Upload {
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            arena.lengths.remove(&at);
         }
     }
+}
+
+/// The requested extent of a live upload, without adjacent allocations or block padding.
+/// Geometry tables use this boundary instead of treating the whole arena as descriptors.
+pub(crate) fn allocation(address: usize) -> Option<(usize, usize)> {
+    let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    arenas.iter().find_map(|arena| {
+        let (&start, &len) = arena.lengths.range(..=address).next_back()?;
+        (address < start + len).then_some((start, len))
+    })
 }
 
 /// The block handed out that holds `address`: its start and bytes (whole
@@ -302,6 +320,9 @@ mod tests {
         let (pa, pb) = (a.start(), b.start());
         assert!((pa as usize) >= 1 << 32 && (pb as usize) + 2 * BLOCK <= 1 << 40);
         assert!((pa as usize).is_multiple_of(BLOCK) && pa != pb);
+        assert_eq!(allocation(pa as usize + 99), Some((pa as usize, 100)));
+        assert_eq!(allocation(pa as usize + 100), None);
+        assert_eq!(allocation(pb as usize + BLOCK), Some((pb as usize, BLOCK + 1)));
         // SAFETY: 100 bytes were handed out.
         unsafe { pa.write_bytes(0xab, 100) };
         drop(a);

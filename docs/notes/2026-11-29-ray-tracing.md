@@ -172,3 +172,59 @@ or size. The previous code leaves the GPU flag unpacked and fails the
 readback assertion. With the fix, the readback and all three memory tests pass
 on the RTX 5090. The test also checks that unchanged input keeps its unpacked
 GPU state between stages. Gameplay validation is in progress.
+
+## Preliminary warm-cache comparison
+
+One gameplay run each on main `5d7cacf8` and candidate `1daa982f`, on the RTX
+5090 / NVIDIA 580.173.02, i9-14900KS, 64 GB, Pop!_OS 22.04 / Proton 11.0,
+Series X at 3840x2160 with the Proton profile. Both used PR #155's launcher
+and native wait fixes; neither included PR #156. Ambient substitutes were off.
+The base left the builder off; the candidate enabled the three R-1 switches
+and the builder. Neither run had concurrent local builds or GPU tests.
+
+Completed capture timestamps give these rates:
+
+| Interval | Main FPS / ms per frame | Candidate FPS / ms per frame |
+|---|---:|---:|
+| Opening, world frames 2-80 | 3.78 / 264.45 | 2.06 / 486.24 |
+| First room, world frames 600-1000 | 5.22 / 191.46 | 3.29 / 303.75 |
+
+The room cameras match; the opening cameras differ, so the opening figure is
+not an exact scene comparison. No pipelines were compiling in either room
+interval. Both completed 1,000 world frames without a stack-size override,
+stack overflow, crash or device loss. The candidate's room captures show more
+wall and bunk detail and less dark smearing, but some node bounds are still
+wrong and page misses continue. These results do not establish correct
+end-to-end lighting; FPS regresses with the additional R-1 work enabled.
+R-1 remains open and this PR remains a draft.
+
+The comparison above is preliminary. Further correctness work is in progress; the final
+base-versus-branch measurement is deferred until the rendering fixes are complete.
+
+## Geometry input preparation
+
+A targeted early-world diagnostic on the RTX 5090 / NVIDIA 580.173.02,
+3840x2160, found that 20 of 32 sampled triangle-unpacking dispatches had no
+GPU directory entry for their vertex input at recording time. Their CPU
+input was present. Nineteen of those dispatches produced a first triangle
+with all vertices collapsed to one position. Seven referenced transforms
+were also unmapped. This is a correctness diagnostic, not an FPS sample.
+
+The root table itself was available. Preparing that table and later servicing
+page faults cannot repair a one-time unpack that already consumed zeros.
+`LEONIDA_BVH_INPUTS=1` prepares the ranges referenced by the builder's
+structured geometry table before dispatch: vertices, indices, transforms,
+and the console's compressed-format metadata. This is off by default.
+The table uses the field layout of
+[`D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_raytracing_geometry_triangles_desc),
+with console formats handled by the builder. Upload allocations now retain
+their requested extents so parsing does not continue into neighboring
+allocations. Input ranges are bounded, and a dispatch whose inputs cannot
+be prepared is withheld.
+
+An authored GPU regression failed before this change because its indirect
+inputs had no mappings. It now verifies GPU readback of non-page-aligned
+inputs, compressed metadata before the vertex address, and vertex and index
+data spanning multiple pages. All four memory tests pass on the RTX 5090.
+Runtime verification of this change is in progress. Final FPS measurement
+remains deferred until correctness validation is complete.

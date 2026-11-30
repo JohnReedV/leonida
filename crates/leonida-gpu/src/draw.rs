@@ -1799,7 +1799,26 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        let geometry: Vec<_> = if use_ != crate::memory::Use::Reads
+            && crate::pipeline::is_builder(self.pipeline as This)
+            && crate::memory::geometry::on()
+        {
+            t.used.iter().filter(|u| {
+                u.kind == ResourceType::Srv && u.root == RootType::Descriptor && u.stride == 48
+            }).filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let inputs = crate::memory::Inputs {
+            addresses: &addresses,
+            written: &written,
+            constants: &constants,
+            geometry: &geometry,
+        };
+        crate::memory::ready(list, heap, inputs, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
