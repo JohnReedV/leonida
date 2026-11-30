@@ -121,7 +121,7 @@ use crate::dxbc::{Container, FourCC};
 
 /// `LEONIDA_RT_WAVES=1` enables exact whole-wave traversal retries and
 /// numeric masks that include inactive lanes of a complete compute wave. It also
-/// preserves partial builder dispatch masks when a console wave uses two host waves.
+/// preserves partial builder dispatch masks while allowing explicit lane reactivation.
 /// Off by default while end-to-end ray tracing is being validated. Other
 /// wave64 shaders keep their existing retry policy.
 fn rt_waves_on() -> bool {

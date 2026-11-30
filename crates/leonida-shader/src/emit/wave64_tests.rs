@@ -935,6 +935,71 @@ fn partial_builder_waves_keep_exchanges_and_bound_their_stores() {
     }
 }
 
+/// A partial guest wave may explicitly enable every lane, then restore its initial mask.
+#[test]
+fn partial_wave32_can_reactivate_lanes_before_restoring_exec() {
+    let native = native_of(
+        &[
+            0xBE8C_3DC1, // s_or_saveexec_b32 s12, -1
+            0x7E0A_0300, // v_mov_b32 v5, v0
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0xD760_0007,
+            0x0001_3F05, // v_readlane_b32 s7, v5, 31
+            0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+            0x7E04_0207, // v_mov_b32 v2, s7
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xE074_1000,
+            0x8002_0201, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+        ],
+        false,
+        32,
+    );
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let was = super::TEST_RT_WAVES.replace(Some(true));
+    let result = lowered_counted(&native, &p, &HashSet::new(), 32, true);
+    super::TEST_RT_WAVES.set(was);
+    let shader = result.unwrap();
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .unwrap();
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator");
+    validator.validate(&mut shader.dxil.clone()).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        return;
+    };
+    for count in [1u32, 7, 16, 31, 32] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[limit.index as usize] = count;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants))],
+                    views: &[View::RawUav(68)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        for (lane, pair) in out[0].chunks_exact(2).enumerate() {
+            let expected = if lane < count as usize {
+                [31, 31]
+            } else {
+                [0, 0]
+            };
+            assert_eq!(pair, expected, "count {count}, lane {lane}");
+        }
+    }
+}
+
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.
 fn lowered_with_wave(
     native: &NativeProgram,

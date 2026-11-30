@@ -118,8 +118,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not count or store. With R-1 enabled,
-/// two host waves retain their physical lanes for exchanges and mask the initial
-/// guest EXEC instead. Explicit guest group barriers keep the previous policy.
+/// host waves retain their physical lanes for exchanges and explicit reactivation,
+/// and mask the initial guest EXEC instead. Explicit guest group barriers keep the previous policy.
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;

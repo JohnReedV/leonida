@@ -1,5 +1,5 @@
-//! Dispatch dimensions counted in threads, including a partial console wave split
-//! between two host waves. Those host lanes must meet even when their guest EXEC is clear.
+//! Dispatch dimensions counted in threads. With R-1 enabled, physically present
+//! host lanes can meet and can be reactivated even when their initial guest EXEC is clear.
 use super::*;
 
 pub(super) fn lower_options(
@@ -8,7 +8,7 @@ pub(super) fn lower_options(
     enabled: bool,
 ) -> Result<Lowered, ShaderError> {
     let (st, resources, adjusted);
-    let parts = if counted && parts.native.wave64 && host_max_wave() == 32 {
+    let parts = if counted && super::super::rt_waves_on() {
         st = crate::structure::structure_entry(parts.p, &parts.st.wide, &parts.st.host_wide, true)?;
         resources =
             crate::resource::track(parts.p, &parts.native.layout, parts.native.stage, Some(&st))?;
@@ -66,9 +66,9 @@ impl Lower<'_> {
         let all = self.s.m.cmp(entry, pred::EQ, limit, zero);
         let inside = self.s.m.cmp(entry, pred::IULT, x, limit);
         let runs = self.s.m.bin(entry, Bin::Or, all, inside);
-        if self.x.native.wave64 && host_max_wave() == 32 {
+        if super::super::rt_waves_on() {
             // Preserve the initial guest mask, including numeric reads and save/restore.
-            // An early return would strand the other half at an exchange barrier.
+            // Early returns would also prevent explicit EXEC writes from reactivating lanes.
             self.dispatch_mask = Some(runs);
         } else {
             let (body, done) = (self.s.m.new_block(), self.s.m.new_block());

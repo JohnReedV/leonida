@@ -129,3 +129,18 @@ shader tests and both Windows-target clippy configurations also pass. A repeat
 live diagnostic found no damaged header among 48 sampled structures (2,232
 before-and-after samples), with all 53 builder pipelines active. Memory-page
 misses remain; lighting and the longer gameplay run are still being checked.
+
+The longer diagnostic completed 1,500 world frames with no stack overflow,
+crash or device loss. The first room was visible, but the memory misses and
+frame times still require investigation; this was not a formal FPS run.
+
+An additional authored regression isolates explicit reactivation in a partial
+wave32 dispatch: it enables all lanes, writes their thread IDs, restores the
+initial EXEC, and reads lane 31 before storing only from the original lanes.
+Early host returns cannot preserve that lane's value. The initial-mask path
+therefore applies to wave32 builder dispatches too when `LEONIDA_RT_WAVES=1`.
+The existing barrier exclusion and default-off behavior remain unchanged.
+The regression fails on the previous implementation and passes all five thread
+counts on the RTX 5090 with the change. All 16 wave-control GPU tests pass,
+all 52 private builder programs still translate, and 229 native shader tests
+and both Windows-target clippy checks pass. Combined gameplay is pending.
