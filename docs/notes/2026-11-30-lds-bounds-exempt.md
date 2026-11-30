@@ -84,12 +84,21 @@ on a unit. Not measured. `all` does that to every compute program with LDS: use 
    { "profiles": [ { "name": "faces", "env": { "LEONIDA_LDS_BOUNDS_EXEMPT": "<hash>,<hash>" } } ] }
    ```
 
-   With no `match` and no `opt_in` it applies on every card.
+   With no `match` and no `opt_in` it applies on every card, as long as no profile list is named. If
+   `leonida.toml` has `profiles = [...]` under `[graphics]`, or the game is started with `-Profile` (or
+   `LEONIDA_PROFILE`), only `base` and the profiles named there apply: add `faces` to that list, or the
+   profile is skipped without a word and faces stay broken. `leonida config --graphics` shows whether the
+   value is in use.
 3. Start the game as usual. The first run translates every shader again, so it stutters.
+
+`leonida translate` (the census and validator, as well as `--warm`) translates each container with its hash
+too, so it checks the same widened translation a run uses.
 
 ## Tests
 
 With made-up hashes: parsing (whole hashes only, prefixes and non-hex entries left out, `0` and empty name
 none, `all` every program), the widening, a nested `with_program` and one that panics. On the card and
-WARP: a group of 64 threads with 512 bytes in its header writes and reads LDS at byte 2048. The read gives
-0 for a program not named and the written value for one that is.
+WARP: a group of 64 threads with 512 bytes in its header writes and reads one LDS dword. For a program not
+named, the read gives 0 at byte 2048 and at byte 31,740. For a named one it gives the written value at
+byte 2048 and at byte 31,740 (its last dword), and 0 at byte 31,744, the first past it, so a named program
+is shown to be still bounded rather than unbounded.

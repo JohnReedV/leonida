@@ -55,7 +55,7 @@ fn exempt(list: &[String], program: &str) -> bool {
 
 /// Group memory the translation may add behind a program's own (wave exchanges, counters and
 /// meetings: at most 177 dwords, for a group of 1,024), left free when [`title_lds`] widens it.
-const OWN_LDS_DWORDS: u32 = 256;
+pub(super) const OWN_LDS_DWORDS: u32 = 256;
 
 // (a pair of exchange dwords per console wave, one counter, and per console wave a meeting
 // counter and two buffers of four dwords, for the 16 console waves of a group of 1,024)
@@ -89,6 +89,8 @@ thread_local! {
 /// programs ([`lds_bounds_exempt`]). What was on the thread before (the outer program of a nested
 /// call, or none) is put back when `f` returns or unwinds, so a translation that panics leaves no
 /// stale hash on a worker thread that is used again.
+///
+/// After VIctory-NVIDIA 73cb080d (#2368), as are [`exempt_list`] and [`exempt`].
 pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     /// The thread's program from before [`with_program`], put back on drop.
     struct Restore(String);
