@@ -297,3 +297,31 @@ arena-backed inputs at submission. Their CPU reads are declared to the copy
 planner, and ordinary buffer inputs keep their existing shadow refresh.
 All eight address-memory tests pass with these fixes combined on the same
 RTX 5090 / NVIDIA 580.173.02 / Proton 11.0 setup.
+
+## Multiword reads across separately mapped pages
+
+The submission-order candidate completed the room run without a crash or
+stack override, but three active roots in one structure still had nonfinite
+bounds. Its stored triangle positions were finite. Two child links in an
+internal node were zero, so the subsequent bounds pass read the structure's
+header as a triangle.
+
+A private stage capture located the corresponding four-word input eight
+bytes before a 64 KiB title-page boundary. The normal run mapped those two
+pages to nonadjacent GPU offsets. The instrumented run happened to place
+them consecutively and produced correct links. The translator had resolved
+only the first page, then read all four words from that GPU buffer.
+
+With `LEONIDA_VIEW_ADDRS=1`, raw root-buffer loads, global loads through
+root views, arbitrary-address global loads, and arbitrary-address scalar
+loads now follow each page mapping when a multiword access crosses a page.
+The common case retains one directory lookup and one vector load. Only
+crossing lanes execute the extra reads; no GPU wait or CPU readback is added.
+
+Four authored hardware regressions reproduced the stale-padding reads
+before their fixes and pass afterward on the RTX 5090 / NVIDIA 580.173.02,
+using Proton 11. The expanded checks cover 19 cases: two-, three- and
+four-word reads, reads ending at or beginning on a page boundary, separate
+GPU buffers with nonzero mapping offsets, and carry into the high address
+word. Inputs are constructed by the tests, with no game-derived fixtures.
+The broader shader suite and normal-execution room validation are pending.

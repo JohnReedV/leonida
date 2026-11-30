@@ -45,7 +45,8 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT;
 
 /// `LEONIDA_VIEW_ADDRS=1` supplies title addresses for descriptors selected
-/// by a computed heap index. Off by default until the complete ray-tracing
+/// by a computed heap index and follows separate page mappings for multiword
+/// address loads. Off by default until the complete ray-tracing
 /// path is validated; the host expands the existing metadata buffer only
 /// when enabled. The switch is included in the translation fingerprint.
 pub fn view_addrs_on() -> bool {

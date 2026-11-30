@@ -3,6 +3,55 @@
 use super::*;
 
 impl Lower<'_> {
+    /// A multiword load normally needs one directory lookup and one vector load.
+    /// A packed record can straddle two title pages whose GPU storage is unrelated.
+    /// Only those lanes take the second path, translating each remaining word.
+    pub(super) fn address_load(&mut self, lo: V, hi: V, count: u32, guard: Option<V>) -> Vec<V> {
+        let (h, byte) = self.memory(lo, hi, guard, false);
+        let c = self.cur;
+        let unused = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let mask = self.s.m.i8((1u8 << count) - 1);
+        let result = self.s.op(
+            c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret,
+            139, &[h, byte, unused, mask, align],
+        );
+        let mut words = (0..count)
+            .map(|k| {
+                let word = self.s.m.extract(c, result, k);
+                self.as_int(word)
+            })
+            .collect::<Vec<_>>();
+        if count <= 1 {
+            return words;
+        }
+        let mask = self.s.m.i32(65535);
+        let within = self.s.m.bin(c, Bin::And, lo, mask);
+        let last = self.s.m.i32(65536 - count * 4);
+        let mut crosses = self.s.m.cmp(c, pred::IUGT, within, last);
+        if let Some(guard) = guard {
+            crosses = self.s.m.bin(c, Bin::And, crosses, guard);
+        }
+        let branch = self.begin_guarded(Some(crosses));
+        let mut replacements = Vec::new();
+        for k in 1..count {
+            let (lo, hi) = self.address_plus(lo, hi, (k * 4) as i32);
+            let (h, byte) = self.memory(lo, hi, guard, false);
+            let c = self.cur;
+            let mask = self.s.m.i8(1);
+            let result = self.s.op(
+                c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret,
+                139, &[h, byte, unused, mask, align],
+            );
+            let word = self.s.m.extract(c, result, 0);
+            let word = self.as_int(word);
+            replacements.push((word, words[k as usize]));
+        }
+        let corrected = self.end_guarded(branch, &replacements);
+        words[1..].copy_from_slice(&corrected);
+        words
+    }
+
     /// The selected descriptor's address from the host's existing stride
     /// buffer. Invalid indices give zero rather than another slot's address.
     pub(super) fn heap_view_address(&mut self, site: Site) -> Option<(V, V)> {
@@ -211,6 +260,19 @@ impl Lower<'_> {
                 }
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
+            }
+            if crate::emit::view_addrs_on()
+                && !typed && narrow.is_none() && !store && atomic.is_none() && count > 1
+            {
+                let (lo, hi) = self.root_pointer(src, off).expect("root address");
+                let words = self.address_load(lo, hi, count, guard);
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), word, guard);
+                }
+                return Ok(());
             }
             if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
                 off = byte;

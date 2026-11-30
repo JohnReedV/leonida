@@ -732,6 +732,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
 #[cfg(test)]
 pub enum Root {
     Constants(Vec<u32>),
+    /// An existing dispatch UAV, in readback order, bound by GPU address.
+    Uav(usize),
     /// A table starting at this heap index.
     Table {
         sampler: bool,
@@ -980,7 +982,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1113,6 +1115,8 @@ pub enum View<'a> {
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw buffer UAV initialized with these dwords.
+    RawBufferUav(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1442,11 +1446,14 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
-                    View::TypedUav {
-                        data,
-                        format,
-                        elem_bytes,
-                    } => {
+                    View::RawBufferUav(_) | View::TypedUav { .. } => {
+                        let (data, format, elem_bytes, raw) = match *v {
+                            View::RawBufferUav(data) => (data, DXGI_FORMAT_R32_TYPELESS, 4, true),
+                            View::TypedUav { data, format, elem_bytes } => {
+                                (data, format, elem_bytes, false)
+                            }
+                            _ => unreachable!(),
+                        };
                         let n = data.len() as u32;
                         let bytes = u64::from(n) * 4;
                         let elements = (bytes / u64::from(elem_bytes)) as u32;
@@ -1469,7 +1476,11 @@ impl Host {
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
-                                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                                    Flags: if raw {
+                                        D3D12_BUFFER_UAV_FLAG_RAW
+                                    } else {
+                                        D3D12_BUFFER_UAV_FLAG_NONE
+                                    },
                                     ..Default::default()
                                 },
                             },
@@ -1598,6 +1609,11 @@ impl Host {
                         let mut at = h.GetGPUDescriptorHandleForHeapStart();
                         at.ptr += (index * size) as u64;
                         list.SetComputeRootDescriptorTable(*param, at);
+                    }
+                    Root::Uav(index) => {
+                        list.SetComputeRootUnorderedAccessView(
+                            *param, uavs[*index].0.GetGPUVirtualAddress(),
+                        );
                     }
                     Root::View { srv, data } => {
                         let b = upload(data)?;

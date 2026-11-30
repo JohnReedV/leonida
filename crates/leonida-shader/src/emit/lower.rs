@@ -2291,6 +2291,15 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
+            if super::view_addrs_on() && sub.is_none() && n > 1
+                && let Some((lo, hi)) = self.root_pointer(&src, off)
+            {
+                let words = self.address_load(lo, hi, n, guard);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), word, guard);
+                }
+                return Ok(());
+            }
             match self.root_memory(&src, off, guard, false) {
                 Some((h, byte)) => {
                     off = byte;
@@ -3680,9 +3689,16 @@ impl<'a> Lower<'a> {
     /// the address stays below it). [`Lower::handle`] gives the same view for
     /// the rest of the instruction. None for any other source. Goes on in
     /// another block.
-    /// shortcut: an access of several dwords is taken not to cross the end
-    /// of a host copy (the builder's records lie on their size).
+    /// This translates the first byte only. Multiword address loads use
+    /// [`Lower::address_load`] when R-1 address handling is enabled.
     fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+        let (lo, hi) = self.root_pointer(src, off)?;
+        let (h, byte) = self.memory(lo, hi, guard, store);
+        self.root_copy = Some(h);
+        Some((h, byte))
+    }
+
+    fn root_pointer(&mut self, src: &Source, off: V) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3705,9 +3721,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
-        self.root_copy = Some(h);
-        Some((h, byte))
+        Some((sum, hi))
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -3755,6 +3769,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if super::view_addrs_on() && n > 1 {
+                let words = self.address_load(lo, hi, u32::from(n), guard);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), word, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -3939,6 +3960,13 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            if super::view_addrs_on() && n > 1 {
+                let words = self.address_load(lo, hi, u32::from(n), None);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + first + k as u8), word, None);
+                }
+                continue;
+            }
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
