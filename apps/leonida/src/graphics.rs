@@ -40,21 +40,16 @@ pub fn initialize(config: &Config) -> Result<()> {
 
 #[cfg(windows)]
 fn apply(plan: &Plan) {
-    for (key, value) in &plan.settings {
-        // Explicit environment values already have precedence in the plan.
-        // Leave them alone, including empty values used to disable a switch.
-        if plan
-            .sources
-            .get(key)
-            .is_some_and(|source| source == "environment")
-        {
-            continue;
-        }
+    // Explicit environment values already have precedence in the plan, and
+    // `to_apply` leaves them alone, including empty values used to disable a
+    // switch.
+    for (key, value) in plan.to_apply() {
         // SAFETY: environment updates are thread-safe on Windows. This bridge
         // is Windows-only and runs before the GPU's workers and OnceLocks; the
         // resolver rejects NULs and invalid variable names before this point.
         unsafe { std::env::set_var(key, value) };
     }
+    leonida_core::graphics::note_applied(plan.to_apply().map(|(key, _)| key));
 }
 
 #[cfg(not(windows))]
