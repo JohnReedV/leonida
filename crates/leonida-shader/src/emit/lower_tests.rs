@@ -6,6 +6,148 @@ use crate::{io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+fn heap_address_shader(enabled: bool) -> Result<Lowered, crate::ShaderError> {
+    // A slot index supplied in s1 selects a descriptor from the heap in s0.
+    // Store its address words to an ordinary UAV table in s2.
+    let words = [
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xF408_0301,
+        0xFA00_0000, // s_load_dwordx4 s[12:15], s[2:3], 0
+        0x8F08_8501, // s_lshl_b32 s8, s1, 5
+        0x8008_0800, // s_add_u32 s8, s0, s8
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0xF408_0404,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[8:9], 0
+        0x7E02_0210, // v_mov_b32 v1, s16
+        0x7E04_0211, // v_mov_b32 v2, s17
+        0xE070_0000,
+        0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+        0xE070_0004,
+        0x8003_0200, // buffer_store_dword v2, off, s[12:15], 0 offset:4
+        S_ENDPGM,
+    ];
+    let layout = vec![
+        root(RootType::ResourceHeap, 0, 0),
+        root(RootType::Constants, 1, 1),
+        root(RootType::Table, 2, 2),
+    ];
+    let used = vec![UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 2,
+        slot: 2,
+    }];
+    let was = super::super::shader::TEST_VIEW_ADDRS.replace(Some(enabled));
+    let result = lower_with(&words, layout, used);
+    super::super::shader::TEST_VIEW_ADDRS.set(was);
+    result
+}
+
+#[test]
+fn a_heap_selected_descriptor_supplies_its_address_as_data() {
+    let lowered = heap_address_shader(true).unwrap();
+    assert!(lowered.root_srvs.contains(&super::super::SLOT_STRIDES));
+    assert!(!lowered.root_srvs.contains(&super::super::SLOT_MEMORY));
+}
+
+#[test]
+fn heap_address_opt_in_leaves_the_disabled_translation_unchanged() {
+    assert!(heap_address_shader(false).is_err());
+    assert!(heap_address_shader(true).is_ok());
+    assert!(heap_address_shader(false).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn heap_address_words_execute_with_null_and_out_of_range_slots() {
+    use super::super::host::{Dispatch, Host, Root, View};
+    use super::super::{HostShader, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES, valu_tests};
+    let _one = valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let l = heap_address_shader(true).unwrap();
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        image_bindings: l.image_bindings,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        root_indexed_views: Vec::new(),
+    };
+    let mut validator = super::super::validator::Validator::load(
+        super::super::validator::Validator::default_path().as_deref(),
+    )
+    .expect("DXIL validator");
+    validator
+        .validate(&mut shader.dxil.clone())
+        .expect("valid address shader");
+    let mut devices = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(pipeline) => pipeline,
+            Err(e) => {
+                eprintln!("device does not support this address shader (warp {warp}): {e}; not run");
+                continue;
+            }
+        };
+        devices += 1;
+        for (slot, expected) in [
+            (0, [0, 0]),
+            (3, [0xFFFF_FF00, 0x12]),
+            (SLOT_STRIDES_COUNT - 1, [0x1234_5600, 0xAB]),
+            (SLOT_STRIDES_COUNT, [0, 0]),
+        ] {
+            let mut table = vec![0; (3 * SLOT_STRIDES_COUNT) as usize];
+            let at = (SLOT_VIEW_ADDRESSES + 6) as usize;
+            table[at..at + 2].copy_from_slice(&[0xFFFF_FF00, 0x12]);
+            let at = (SLOT_VIEW_ADDRESSES + 2 * (SLOT_STRIDES_COUNT - 1)) as usize;
+            table[at..at + 2].copy_from_slice(&[0x1234_5600, 0xAB]);
+            let mut values = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                values[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 1) => slot,
+                    (RootType::ResourceHeap, 0) | (RootType::Table, 2) => 0,
+                    other => panic!("unexpected address-shader input {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(values)),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: table,
+                                },
+                            ),
+                        ],
+                        views: &[View::RawUav(2)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            assert_eq!(out[0], expected, "slot {slot}, warp {warp}");
+        }
+    }
+    if devices == 0 {
+        eprintln!("no compatible SM 6.6 device; GPU readback not run");
+    }
+}
+
 #[test]
 fn packed_pixel_inputs_find_their_second_row() {
     use super::super::container::SigElement;
@@ -197,6 +339,7 @@ fn lower_wave(
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native).unwrap();
+
     lower(&Parts {
         native: &native,
         p: &p,

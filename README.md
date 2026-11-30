@@ -272,6 +272,21 @@ input-responsive gameplay. A subsequent 1,000-world-frame launcher replay confir
 intro is visible without the whiteout; steady 30 FPS remains unresolved. See the
 [startup validation note](docs/notes/2026-11-29-proton-compiler-stacks.md).
 
+To try the title's ray-traced lighting, add the opt-in `ray-tracing` profile. On Proton:
+
+```toml
+[graphics]
+profiles = ["proton", "ray-tracing"]
+```
+
+Edit the existing `profiles` line and keep any other profiles you use, then launch normally
+with `scripts/run-gta6-linux.sh`. On Windows, add `ray-tracing` to your existing list and use
+`run-gta6.ps1`. The profile enables structure building and traversal together and disables the
+ambient-light substitutes. Remove `ray-tracing` to restore your earlier selection. The intro
+and first room were tested on an RTX 5090 with Proton 11; the benchmark completed
+1,000 world frames. Other cards and later scenes remain unmeasured. See the
+[rendering checks and frame-rate comparison](docs/notes/2026-11-29-ray-tracing.md).
+
 For the optional NVIDIA shader compatibility fix, select `nvidia-code-tables`:
 
 ```toml

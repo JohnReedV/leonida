@@ -31,8 +31,9 @@
 //! submission reads the destination on the CPU, it waits for them instead
 //! ([`Placed::waits`]).
 //!
-//! Copies to memory that has no host copy yet are done as before: nothing on
-//! the card has read or written it. So are those of more than 8 MiB out of
+//! Copies to memory that has no host copy yet are done as before, except for
+//! address-based shader results: these need a destination on the card even
+//! when the CPU is their first reader. So are copies of more than 8 MiB out of
 //! memory shaders do not write (streaming).
 
 use super::*;
@@ -202,10 +203,15 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        let window = crate::memory::written_window(src as u64, len as u64);
+        let to = crate::shadow::peek(dst as u64, len as u64).or_else(|| {
+            window.as_ref()?;
+            crate::shadow::find(dst as u64, len as u64)
+        });
+        let Some(to) = to.filter(|s| !s.in_place()) else {
             return false;
         };
-        let own = shaders_own(src, len);
+        let own = window.or_else(|| shaders_own(src, len));
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {

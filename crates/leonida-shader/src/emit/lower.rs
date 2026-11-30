@@ -32,6 +32,8 @@ mod image_class;
 
 #[path = "buffer.rs"]
 mod buffer;
+#[path = "dispatch.rs"]
+mod dispatch;
 #[path = "halves.rs"]
 pub(super) mod halves;
 pub use halves::set_host_pixel_wave;
@@ -89,6 +91,7 @@ pub(crate) struct Lowered {
     pub early_depth: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct Parts<'a> {
     pub native: &'a NativeProgram,
     pub p: &'a Program,
@@ -114,10 +117,9 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
-/// Their lanes past the count must not run (they count the lanes of a wave
-/// and store). Not where a group barrier would wait for lanes that left, nor
-/// where two host waves of 32 stand for a console wave (they exchange, which
-/// takes all lanes).
+/// Their lanes past the count must not count or store. With R-1 enabled,
+/// host waves retain their physical lanes for exchanges and explicit reactivation,
+/// and mask the initial guest EXEC instead. Explicit guest group barriers keep the previous policy.
 fn counted_in_threads(parts: &Parts) -> bool {
     let crate::native::StageIo::Cs(cs) = &parts.native.io else {
         return false;
@@ -125,13 +127,13 @@ fn counted_in_threads(parts: &Parts) -> bool {
     cs.threads[0] > 1
         && cs.threads[1..] == [1, 1]
         && crate::spill::is_spilled(parts.native)
-        && (!parts.native.wave64 || host_max_wave() >= 64)
+        && (!parts.native.wave64 || host_max_wave() >= 64 || super::rt_waves_on())
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
-/// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
-/// bc3cd4b0, which does so for two of the programs by their digests).
+/// [`lower`]; `counted`: honor the dispatch's thread limit, keeping split host waves
+/// present for their exchanges (`USER_DISPATCH_THREADS_X`; after DexNom/VIctory
+/// bc3cd4b0, which uses early returns for two programs selected by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let enabled = std::env::var_os("LEONIDA_UINT_IMAGES").is_some_and(|v| v == "1");
     let guards = std::env::var_os("LEONIDA_BUFFER_LOAD_GUARDS").is_some_and(|v| v == "1");
@@ -148,26 +150,7 @@ pub(super) fn lower_with_buffer_guards(parts: &Parts) -> Result<Lowered, ShaderE
     lower_options(parts, counted_in_threads(parts), false, true)
 }
 
-fn lower_options(parts: &Parts, counted: bool, enabled: bool, guards: bool) -> Result<Lowered, ShaderError> {
-    let mut bad = HashMap::new();
-    loop {
-        let mut lower = Lower::new(parts, &bad);
-        lower.uint_images = enabled;
-        lower.buffer_load_guards = guards;
-        match lower.run(counted) {
-            Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
-                }
-            }
-            Err(Stop::Fail(e)) => return Err(e),
-        }
-    }
-}
+use dispatch::lower_options;
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
@@ -312,6 +295,7 @@ struct Lower<'a> {
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
+    dispatch_mask: Option<V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
@@ -443,6 +427,8 @@ struct Lower<'a> {
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
+    /// Full-lane blocks for numeric wave32 masks, without an exchange buffer.
+    mask_lanes: Option<Vec<bool>>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
     /// IR block being lowered.
@@ -2093,6 +2079,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
+            dispatch_mask: None,
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
@@ -2194,6 +2181,9 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
+            mask_lanes: (super::rt_waves_on() && !x.native.wave64)
+                .then(|| all_lane_blocks(x.st))
+                .flatten(),
             def_block: p
                 .blocks
                 .iter()
@@ -2310,6 +2300,15 @@ impl<'a> Lower<'a> {
             };
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
+            }
+            if super::view_addrs_on() && sub.is_none() && n > 1
+                && let Some((lo, hi)) = self.root_pointer(&src, off)
+            {
+                let words = self.address_load(lo, hi, n, guard);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), word, guard);
+                }
+                return Ok(());
             }
             match self.root_memory(&src, off, guard, false) {
                 Some((h, byte)) => {
@@ -2767,30 +2766,7 @@ impl<'a> Lower<'a> {
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
-        if counted {
-            // Before anything else, so that wave counts, reads of the first
-            // lane and stores know only the lanes that run.
-            let original = self.s.entry;
-            let width = self.s.threads.expect("compute thread count")[0];
-            let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
-            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
-                unreachable!()
-            };
-            let Val::I32(thread) = self.thread_id(0) else {
-                unreachable!()
-            };
-            let width = self.s.m.i32(width);
-            let first = self.s.m.bin(original, Bin::Mul, group, width);
-            let x = self.s.m.bin(original, Bin::Add, first, thread);
-            let zero = self.s.m.i32(0);
-            let all = self.s.m.cmp(original, pred::EQ, limit, zero);
-            let inside = self.s.m.cmp(original, pred::IULT, x, limit);
-            let runs = self.s.m.bin(original, Bin::Or, all, inside);
-            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(original, Term::CondBr(runs, body, done));
-            self.s.m.terminate(done, Term::Ret);
-            self.s.entry = body;
-        }
+        self.dispatch_entry(counted);
         self.find_coherent();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -3563,6 +3539,9 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root == RootType::ResourceHeap && super::view_addrs_on() && a.offset % 32 == 0 {
+            return self.heap_view_address(site);
+        }
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
             return None;
         }
@@ -3720,9 +3699,16 @@ impl<'a> Lower<'a> {
     /// the address stays below it). [`Lower::handle`] gives the same view for
     /// the rest of the instruction. None for any other source. Goes on in
     /// another block.
-    /// shortcut: an access of several dwords is taken not to cross the end
-    /// of a host copy (the builder's records lie on their size).
+    /// This translates the first byte only. Multiword address loads use
+    /// [`Lower::address_load`] when R-1 address handling is enabled.
     fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+        let (lo, hi) = self.root_pointer(src, off)?;
+        let (h, byte) = self.memory(lo, hi, guard, store);
+        self.root_copy = Some(h);
+        Some((h, byte))
+    }
+
+    fn root_pointer(&mut self, src: &Source, off: V) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3745,9 +3731,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
-        self.root_copy = Some(h);
-        Some((h, byte))
+        Some((sum, hi))
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -3795,6 +3779,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if super::view_addrs_on() && n > 1 {
+                let words = self.address_load(lo, hi, u32::from(n), guard);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), word, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -3979,6 +3970,13 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            if super::view_addrs_on() && n > 1 {
+                let words = self.address_load(lo, hi, u32::from(n), None);
+                for (k, word) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + first + k as u8), word, None);
+                }
+                continue;
+            }
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -4011,9 +4009,59 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        // A full wave32 group needs no exchange. Its inactive EXEC bits
+        // still exist in host lanes, so a whole-wave ballot can preserve
+        // them too. A partial wave cannot reconstruct its absent lanes.
+        let full_wave32 = super::rt_waves_on()
+            && !self.x.native.wave64
+            && matches!(self.x.native.io, StageIo::Cs(cs)
+                if cs.threads.iter().product::<u32>().is_multiple_of(32));
+        if full_wave32 && !self.x.st.active.contains(&lo) {
+            // The numeric-phi path can fall back to balloting the joined
+            // mask after an incoming scalar was refused. Reconvergence at
+            // that join does not recover bits lost on its per-lane paths.
+            let mut pending = vec![lo];
+            let mut seen = HashSet::new();
+            let mut divergent = false;
+            while let Some(value) = pending.pop() {
+                if !seen.insert(value) {
+                    continue;
+                }
+                let Some(&b) = self.def_block.get(&value) else {
+                    continue;
+                };
+                if !self.mask_lanes.as_ref().is_some_and(|all| all[b]) {
+                    need(b);
+                    divergent = true;
+                }
+                let block = &self.x.p.blocks[b];
+                if let Some(phi) = block.phis.iter().find(|phi| phi.value == value) {
+                    pending.extend(phi.args.iter().copied());
+                } else if let Some(inst) = block
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.iter().any(|w| w.1 == value))
+                {
+                    pending.extend(inst.reads.iter().filter_map(|&(_, value)| {
+                        self.x.st.masks.contains_key(&value).then_some(value)
+                    }));
+                }
+            }
+            if divergent {
+                return Err(MASK_ELSEWHERE);
+            }
+        }
+        let whole = (self.exchange.is_some() || full_wave32)
+            && !self.local
+            && made.is_none_or(|b| {
+                if full_wave32 {
+                    self.mask_lanes.as_ref().is_some_and(|all| all[b])
+                } else {
+                    self.all_lanes(b)
+                }
+            });
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if (self.exchange.is_some() || full_wave32) && !self.local {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);
@@ -4535,6 +4583,7 @@ impl<'a> Lower<'a> {
 
     fn atom(&mut self, atom: Atom, at: usize) -> Result<V, Why> {
         match atom {
+            Atom::Entry => self.dispatch_mask.ok_or("a dispatch without its initial EXEC"),
             Atom::Lane(v) => self.lane_bits.get(&v).copied().ok_or_else(|| {
                 self.lane_fail
                     .get(&v)

@@ -40,6 +40,31 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// With [`view_addrs_on`], two address dwords per slot follow the strides
+/// in the same upload buffer. Addresses are bytes, as for fixed tables.
+pub const SLOT_VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT;
+
+/// `LEONIDA_VIEW_ADDRS=1` supplies title addresses for descriptors selected
+/// by a computed heap index and follows separate page mappings for multiword
+/// address loads. Off by default until the complete ray-tracing
+/// path is validated; the host expands the existing metadata buffer only
+/// when enabled. The switch is included in the translation fingerprint.
+pub fn view_addrs_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIEW_ADDRS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_VIEW_ADDRS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_VIEW_ADDRS: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the

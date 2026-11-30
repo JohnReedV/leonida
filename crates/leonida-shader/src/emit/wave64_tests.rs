@@ -14,6 +14,62 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+#[test]
+fn an_inactive_lane_mask_keeps_its_bits_in_a_wave32_scalar() {
+    for skip_empty in [false, true] {
+        let mut words = vec![
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xBE94_0380, // s_mov_b32 s20, 0
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        ];
+        if skip_empty {
+            words.push(0xBF88_0001); // s_cbranch_execz past the scalar operation
+        }
+        words.extend([
+            0xBE94_077E, // s_not_b32 s20, exec_lo
+            0xBEFE_0314, // s_mov_b32 exec_lo, s20
+            0x7E0A_0214, // v_mov_b32 v5, s20
+            0xBEFE_030D, // s_mov_b32 exec_lo, s13
+            0x7DA4_009F, // v_cmpx_eq_u32 exec_lo, 31, v0
+            0xE070_0000,
+            0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0
+        ]);
+        let native = native_of(&words, false, 32);
+        let p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let container = crate::Container::parse(&bytes).unwrap();
+        let was = super::TEST_RT_WAVES.replace(Some(false));
+        assert!(super::emit(&container, &native, &p, &st, &io, &res).is_err());
+        super::TEST_RT_WAVES.set(Some(true));
+        let translated = super::emit(&container, &native, &p, &st, &io, &res);
+        super::TEST_RT_WAVES.set(was);
+        let shader = translated.unwrap();
+        let mut validator =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator");
+        validator.validate(&mut shader.dxil.clone()).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for below in [0u32, 1, 10, 31, 32] {
+            let active = if below == 32 {
+                u32::MAX
+            } else {
+                (1u32 << below) - 1
+            };
+            let expected = if skip_empty && below == 0 { 0 } else { !active };
+            let Some(got) = on_the_card(&shader, [below, 0]) else {
+                break; // Still validate the other control-flow variant without a GPU.
+            };
+            assert_eq!(got, expected, "below {below}, skip empty {skip_empty}");
+        }
+    }
+}
+
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.
@@ -778,6 +834,168 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
         for (i, &word) in result[0].iter().enumerate().take(64) {
             let i = i as u32;
             assert_eq!(word, u32::from(i < active) + u32::from(i + 64 < active), "count {count}, word {i}");
+        }
+    }
+}
+
+/// A spilled compute program, after loading its descriptor, reduces a wave and stores
+/// one record per active thread. Rounded-up host lanes must neither count nor store,
+/// but must remain available for the exchanges between the two host waves.
+#[test]
+fn partial_builder_waves_keep_exchanges_and_bound_their_stores() {
+    let mut words = vec![
+        0xBE8E_107E, // s_bcnt1_i32_b64 s14, exec
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend([
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+        0x7E04_020E, // v_mov_b32 v2, s14
+        0x7E06_0207, // v_mov_b32 v3, s7
+        0xE074_1000,
+        0x8002_0201, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+    ]);
+    let mut native = native(&words);
+    // The descriptor-table parameter is the fifth dword of the spilled table.
+    for root in &mut native.layout {
+        root.user_data += 16;
+    }
+    native.used[0].user_data += 16;
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 = 2 << 1;
+    }
+    let mut code: Vec<u8> = [
+        0x8701_FF01u32, 0xFF, // s_and_b32 s1, s1, 0xff
+        0xF400_0100, 0xFA00_0010, // s_load_dword s4, s[0:1], 16
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    code.extend_from_slice(&native.code);
+    native.code = code;
+    let p = crate::spill::build(&native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).unwrap();
+    let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_rt = super::TEST_RT_WAVES.replace(Some(true));
+    let result = super::emit(&container, &native, &p, &st, &io, &res);
+    super::TEST_RT_WAVES.set(was_rt);
+    lower::TEST_HOST_WAVE.set(was_wave);
+    let shader = result.unwrap();
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .expect("split builder waves must receive the dispatch thread count");
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator");
+    validator.validate(&mut shader.dxil.clone()).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        return;
+    };
+    for count in [0u32, 1, 7, 31, 32, 33, 47, 63, 64] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[limit.index as usize] = count;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants))],
+                    views: &[View::RawUav(132)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let active = if count == 0 { 64 } else { count };
+        let bits = active.div_ceil(2);
+        let expected = if bits == 32 {
+            u32::MAX
+        } else {
+            (1 << bits) - 1
+        };
+        for (lane, pair) in out[0].chunks_exact(2).enumerate() {
+            let want = if lane < active as usize {
+                [active, expected]
+            } else {
+                [0, 0]
+            };
+            assert_eq!(pair, want, "count {count}, lane {lane}");
+        }
+    }
+}
+
+/// A partial guest wave may explicitly enable every lane, then restore its initial mask.
+#[test]
+fn partial_wave32_can_reactivate_lanes_before_restoring_exec() {
+    let native = native_of(
+        &[
+            0xBE8C_3DC1, // s_or_saveexec_b32 s12, -1
+            0x7E0A_0300, // v_mov_b32 v5, v0
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            0xD760_0007,
+            0x0001_3F05, // v_readlane_b32 s7, v5, 31
+            0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+            0x7E04_0207, // v_mov_b32 v2, s7
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xE074_1000,
+            0x8002_0201, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+        ],
+        false,
+        32,
+    );
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let was = super::TEST_RT_WAVES.replace(Some(true));
+    let result = lowered_counted(&native, &p, &HashSet::new(), 32, true);
+    super::TEST_RT_WAVES.set(was);
+    let shader = result.unwrap();
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .unwrap();
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator");
+    validator.validate(&mut shader.dxil.clone()).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        return;
+    };
+    for count in [1u32, 7, 16, 31, 32] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[limit.index as usize] = count;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants))],
+                    views: &[View::RawUav(68)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        for (lane, pair) in out[0].chunks_exact(2).enumerate() {
+            let expected = if lane < count as usize {
+                [31, 31]
+            } else {
+                [0, 0]
+            };
+            assert_eq!(pair, expected, "count {count}, lane {lane}");
         }
     }
 }

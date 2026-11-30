@@ -66,6 +66,11 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
+pub(crate) mod geometry;
+
+#[cfg(test)]
+mod copy_tests;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -139,8 +144,8 @@ struct Packed {
     /// The frame it last did.
     frame: u64,
     len: u64,
-    /// Its first two dwords in title memory.
-    header: u64,
+    /// Its fixed header in title memory; only the first two dwords in legacy mode.
+    header: [u8; 64],
 }
 
 struct Memory {
@@ -162,6 +167,8 @@ struct Memory {
     windows: usize,
     /// Packed structures the builder came to: the frame it last did.
     packed: HashMap<u64, Packed>,
+    /// Compare the full header when recognizing a streamed replacement.
+    full_headers: bool,
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
@@ -211,6 +218,36 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// A shader result in an address window can have a different host copy from
+/// the title buffer containing it. Copies must read the window the shader wrote.
+pub(crate) fn written_window(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // LEONIDA_BVH_COPIES=1 preserves GPU ordering when address-based builder
+    // results feed ordinary copies. Off by default while R-1 is validated.
+    if !crate::switch::on("LEONIDA_BVH_COPIES") || len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    let held = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = held.as_ref()?;
+    let n = memory.copy_of(address / PAGE)?;
+    let shadow = memory.copies.get(n)?;
+    let (start, size) = shadow.span();
+    if !shadow.written() || shadow.in_place() || address < start || end > start.checked_add(size)? {
+        return None;
+    }
+    for page in address / PAGE..=(end - 1) / PAGE {
+        if memory.copy_of(page) != Some(n) || memory.pages.contains_key(&page) {
+            return None;
+        }
+        // SAFETY: copy_of checked that this is an entry of the live directory.
+        let offset = unsafe { memory.entry(page).add(1).read() };
+        if u64::from(offset) != (page * PAGE).checked_sub(start)? {
+            return None;
+        }
+    }
+    Some(shadow.clone())
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -245,6 +282,9 @@ impl Memory {
             sweep: 0,
             windows: 0,
             packed: HashMap::new(),
+            // LEONIDA_BVH_RELOAD=1: a streamed replacement can have the same version
+            // and size as its predecessor. Off by default while R-1 is validated.
+            full_headers: crate::switch::on("LEONIDA_BVH_RELOAD"),
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
@@ -463,11 +503,9 @@ impl Memory {
 
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
-        let mut header = [0u8; 8];
-        crate::texture::committed(address as *const u8, 8) && {
-            crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-            self.packed.get(&address).is_some_and(|p| p.header == u64::from_le_bytes(header))
-        }
+        self.packed_at(address).is_some_and(|(_, header)| {
+            self.packed.get(&address).is_some_and(|p| p.header == header)
+        })
     }
 
     /// Looks at some of the pages and packed structures again.
@@ -581,15 +619,16 @@ impl Memory {
     }
 
     /// The bytes of a packed structure title memory has at `address` by now,
-    /// and its first two dwords.
-    fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
+    /// and the header used to recognize a replacement at the same address.
+    fn packed_at(&self, address: u64) -> Option<(u64, [u8; 64])> {
         if address & 0xFF != 0 {
             return None;
         }
-        let mut header = [0u8; 8];
-        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-        let header = u64::from_le_bytes(header);
-        Some((packed_len(header)?, header))
+        let mut header = [0u8; 64];
+        let bytes = if self.full_headers { header.len() } else { 8 };
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, bytes, false);
+        let size = u64::from_le_bytes(header[..8].try_into().unwrap());
+        Some((packed_len(size)?, header))
     }
 
     /// At the submission of a list whose builder dispatch was given `address`
@@ -606,7 +645,7 @@ impl Memory {
             // Anything else: what came since its page was first taken.
             for page in page..=(address + VIEW - 1) / PAGE {
                 if self.pages.get(&page).is_some_and(|h| h.born + YOUNG >= self.frame) {
-                    self.take(page, 0, PAGE as usize, false);
+                    self.take_landed(page, 0, PAGE as usize, false);
                 }
             }
             return;
@@ -617,8 +656,12 @@ impl Memory {
             if known.header == header && soon {
                 return;
             }
-            if known.header != header {
+            if known.len != len || !self.full_headers && known.header != header {
                 self.gone(address);
+            } else {
+                // Keep the page and its other structures. Only this allocation's
+                // packed bytes must replace what the GPU previously unpacked.
+                known.header = header;
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -640,7 +683,7 @@ impl Memory {
         for page in page..=last {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+            self.take_landed(page, from as usize, to as usize, true);
         }
         self.stats.packed += 1;
     }
@@ -661,8 +704,28 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
-        self.take(page, 0, PAGE as usize, true);
+        self.take_landed(page, 0, PAGE as usize, true);
+        if self.full_headers {
+            self.directory.1.update(self.entry(page) as usize, 8);
+        }
         true
+    }
+
+    /// A submission-time reload must also reach the copy's upload staging.
+    /// Its ordinary refresh may already have run before this host callback.
+    /// Updating these ranges here keeps the reload in submission order without
+    /// introducing a GPU wait or invalidating unrelated copies' refreshes.
+    fn take_landed(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+        self.take(page, from, to, whole);
+        if self.full_headers {
+            self.upload_taken(page, from, to);
+        }
+    }
+
+    fn upload_taken(&self, page: u64, from: usize, to: usize) {
+        if let Some(held) = self.pages.get(&page) {
+            self.copies[held.copy].update(held.at + from, to - from);
+        }
     }
 
     /// Bytes `from..to` of `page` from title memory into its arena's page, at
@@ -923,6 +986,14 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Addresses and constants bound for one dispatch or draw.
+pub(crate) struct Inputs<'a> {
+    pub addresses: &'a [u64],
+    pub written: &'a [u64],
+    pub constants: &'a [u32],
+    pub geometry: &'a [u64],
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -932,12 +1003,11 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
-    addresses: &[u64],
-    written: &[u64],
-    constants: &[u32],
+    inputs: Inputs<'_>,
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let Inputs { addresses, written, constants, geometry } = inputs;
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
@@ -989,6 +1059,13 @@ pub(crate) fn ready(
                 m.ready(at, 1);
             }
         }
+    }
+    for &at in geometry {
+        let Some(ranges) = m.geometry(at) else {
+            tracing::warn!("builder geometry inputs could not be prepared; dispatch withheld");
+            return None;
+        };
+        m.geometry_on_submit(list, ranges);
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
@@ -1311,6 +1388,164 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_structure_is_uploaded_before_its_first_dispatch() {
+        const CHILD: &str = "LEONIDA_TEST_STREAMED_STRUCTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "memory::tests::streamed_structure_is_uploaded_before_its_first_dispatch",
+                    "--exact", "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LEONIDA_BVH_RELOAD", "1")
+                .env("LEONIDA_REFRESH_FRONT", "1")
+                .status()
+                .expect("isolated streamed-structure regression");
+            assert!(status.success(), "streamed-structure child failed: {status}");
+            return;
+        }
+        let Some(host) = host() else {
+            eprintln!("streamed structure: no host GPU");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("streamed structure: no descriptor heap");
+            return;
+        };
+        let Some(memory) = Memory::new() else {
+            eprintln!("streamed structure: no address-memory buffers");
+            return;
+        };
+        *MEMORY.lock().unwrap() = Some(memory);
+        let title = crate::upload::reserve(3 * PAGE as usize).unwrap() as u64;
+        let first = [0x8102_0006u32, 1, 17, 1];
+        let second = [0x8102_0006u32, 2048, 18, 1];
+        // SAFETY: our committed, aligned page holds the authored header.
+        unsafe {
+            std::ptr::copy_nonoverlapping(first.as_ptr(), title as *mut u32, first.len());
+        }
+        let list = host.new_list().unwrap();
+        let inputs = Inputs {
+            addresses: &[title], written: &[title], constants: &[], geometry: &[],
+        };
+        assert!(ready(&list, &heap, inputs, Use::Builds { back: false }, None).is_some());
+        let (copy, offset, directory) = {
+            let held = MEMORY.lock().unwrap();
+            let memory = held.as_ref().unwrap();
+            let copy = memory.copies[memory.copy_of(title / PAGE).unwrap()].clone();
+            // SAFETY: the live directory is locked.
+            let offset = unsafe { memory.entry(title / PAGE).add(1).read() } as u64;
+            assert!(memory.copy_of(title / PAGE + 1).is_none());
+            (copy, offset, memory.directory.1.clone())
+        };
+        let (readback, mapped) = host.shared_buffer(24).unwrap();
+        // Streaming completes after recording and before submission.
+        // SAFETY: our page and both GPU buffers remain live and in range.
+        unsafe {
+            std::ptr::copy_nonoverlapping(second.as_ptr(), title as *mut u32, second.len());
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, 0, &copy.buffer, offset, 16);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &directory.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(
+                &readback, 16, &directory.buffer, (title / PAGE + 1) * 8, 8,
+            );
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &directory.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: the readback has completed and holds six dwords.
+        let got = unsafe { std::slice::from_raw_parts(mapped.cast::<u32>(), 6) };
+        assert_eq!(&got[..4], second);
+        assert_ne!(got[4] & !MEMORY_READ_ONLY, 0, "new page visible to the first dispatch");
+    }
+
+    /// A fresh packed payload at a recently used address must replace the GPU's
+    /// unpacked bytes, even when its version and allocation size did not change.
+    #[test]
+    fn reused_packed_structure_reloads_unchanged_header_words() {
+        let Some(host) = host() else {
+            eprintln!("packed structure reload: no host GPU");
+            return;
+        };
+        let Some(mut memory) = Memory::new() else {
+            eprintln!("packed structure reload: no address-memory buffers");
+            return;
+        };
+        memory.full_headers = true;
+        memory.frame = 10;
+        assert!(memory.another());
+        let title = crate::upload::reserve(PAGE as usize).expect("authored title page");
+        let words = [0x8102_0006u32, 1, 17, 1];
+        // SAFETY: our committed page, at least sixteen bytes and dword aligned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), title as *mut u32, words.len());
+        }
+        memory.ready(title as u64, 128);
+        memory.land(title as u64);
+        let copy = memory.copies[memory.copy_of(title as u64 / PAGE).unwrap()].clone();
+        if !copy.carded() {
+            eprintln!("packed structure reload: no GPU-local arena");
+            return;
+        }
+        let held = &memory.pages[&(title as u64 / PAGE)];
+        let offset = held.at as u64 - copy.span().0;
+        let (readback, mapped) = host.shared_buffer(16).expect("header readback");
+        let read = |memory: &Memory| {
+            let list = host.new_list().unwrap();
+            memory.bring_up(&list);
+            // SAFETY: open list and live buffers, with sixteen bytes at both offsets.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 0, &copy.buffer, offset, 16);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &copy.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+            // SAFETY: mapped readback after synchronous completion, sixteen bytes.
+            unsafe { std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec() }
+        };
+        assert_eq!(read(&memory), words);
+        let (unpacked, from) = host.shared_buffer(4).unwrap();
+        // SAFETY: four-byte upload mapping, no GPU use yet.
+        unsafe { from.cast::<u32>().write(0x8002_0006) };
+        let list = host.new_list().unwrap();
+        // SAFETY: open list, four-byte upload and an in-range destination.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&copy.buffer, offset, &unpacked, 0, 4);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        memory.land(title as u64);
+        assert_eq!(read(&memory)[0], 0x8002_0006);
+        memory.frame += 1;
+        // SAFETY: a different authored payload in the same committed title allocation.
+        unsafe { (title as *mut u32).add(2).write(23) };
+        crate::watch::wrote(title + 8, 4);
+        memory.ready(title as u64, 128);
+        memory.land(title as u64);
+        assert_eq!(read(&memory), [0x8102_0006, 1, 23, 1]);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
