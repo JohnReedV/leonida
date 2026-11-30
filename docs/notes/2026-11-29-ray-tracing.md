@@ -81,4 +81,20 @@ the previous refusal because their absent lanes cannot supply those bits.
 An authored GPU regression checks complementary masks with and without an
 empty-path branch at five lane counts. All 14 wave-control GPU tests pass on
 the hardware above. With both new switches, the private traversal corpus
-emits 64/64 programs. End-to-end lighting and FPS remain unverified.
+emits 64/64 programs. All 64 also pass DXIL validation and create pipelines
+on the same RTX 5090 with the Proton code-table setting enabled. An initial
+180-second validation harness timed out during compilation; a single batch
+with a longer bounded timeout completed successfully.
+
+The combined candidate completed a cold-cache launch and 80 world frames
+with all 53 builder pipelines active, normal builder readback and no crash
+or device loss. The intro was visible, but a private structure snapshot
+contained damaged headers and implausible instance bounds. End-to-end
+lighting and FPS remain unverified; shader and pipeline success do not
+resolve that corruption.
+
+Windows CI passed both clippy configurations and the GPU crate's tests, but
+the two new shader GPU tests initially assumed a compatible device existed.
+They now follow the surrounding tests' device-availability handling: validate
+DXIL regardless, and report when GPU execution cannot run. The successful
+hardware readbacks above were measured locally, not on the CI runner.
