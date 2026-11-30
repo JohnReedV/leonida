@@ -42,6 +42,8 @@ mod integer;
 #[path = "loops.rs"]
 mod loops;
 pub(super) use loops::loop_branches;
+#[path = "trips.rs"]
+mod trips;
 
 type Why = &'static str;
 
@@ -87,6 +89,9 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Each loop's iteration limit, by header in block order.
+    #[cfg(test)]
+    pub loop_caps: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -447,6 +452,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
+    #[cfg(test)]
+    loop_caps: Vec<u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -2200,6 +2210,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
+            #[cfg(test)]
+            loop_caps: Vec::new(),
             abort: None,
         }
     }
@@ -2804,6 +2817,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.find_trips();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2892,6 +2906,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            loop_caps: self.loop_caps,
             dxil: self.s.finish(),
             user_data,
             image_bindings: self.image_bindings,
@@ -11577,6 +11593,22 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         self.s.m.tag(phi, Tag::Counter);
         self.s.m.tag(next, Tag::Counter);
+        let limit = self.loop_cap(to);
+        let limit = self.s.m.i32(limit);
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, c));
+        let over = self.s.m.cmp(c, p, next, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// Loop `h`'s iteration limit: the stage's, or the loop's own trip
+    /// count where the program fixes it ([`Self::trips`]) and no switch
+    /// names a limit.
+    fn loop_cap(&self, h: usize) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -11587,22 +11619,17 @@ impl<'a> Lower<'a> {
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+        // stop reading data that is not there yet.) A loop whose count the
+        // program fixes cannot run away on missing data, so it runs that
+        // count (at most `trips::TRIP_CEILING`): the loops that fill the
+        // environment BRDF table, 256 and 512 iterations, were cut to 128.
+        let own = self.trips.get(&h).copied().unwrap_or(0);
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
-        let over = self.s.m.cmp(c, p, next, limit);
-        self.s.m.tag(over, Tag::Counter);
-        over
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
