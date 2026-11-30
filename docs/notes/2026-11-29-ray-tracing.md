@@ -263,7 +263,37 @@ An authored GPU readback regression on the RTX 5090 / NVIDIA 580.173.02,
 under Proton 11.0, prepares an identity transform, replaces it with a scale
 and translation, then prepares another build without advancing the frame.
 Before the fix the GPU still reads the identity matrix; afterward it reads
-the replacement. All six address-memory tests pass. The later-room runtime
-check is pending; this test alone does not establish correct lighting.
-The final branch benchmark remains deferred, and unchanged main's existing
-measurement will be reused.
+the replacement. All six address-memory tests passed. A subsequent 680-world-frame
+run completed without a crash or device loss, but its room snapshot still had
+five nonfinite active roots across three structures. This change alone does
+not resolve the runtime bounds failure. The final branch benchmark remains
+deferred, and unchanged main's existing measurement will be reused.
+
+## Submission-time streamed bytes and mappings
+
+The host can refresh upload staging before running a list's deferred host
+callbacks. A streamed structure's reload then changed the arena's CPU bytes
+after their staging refresh, leaving the first GPU build with old data.
+Pages added by the reload also missed that submission's directory refresh.
+With `LEONIDA_BVH_RELOAD=1`, the callback now updates the affected staging
+ranges and new directory entries directly. It does not add a GPU wait or
+invalidate refreshes of unrelated buffers.
+
+An authored RTX 5090 / NVIDIA 580.173.02 regression records through the normal
+address-memory preparation path, then completes a larger streamed structure
+before submission. GPU readback failed with the old header before the data
+fix. With only the data fix, the new page's GPU directory entry was still
+zero. With both changes it sees the replacement header and the new mapping
+in that first submission. All seven address-memory tests pass under Proton
+11.0. Gameplay validation of this submission-order fix is in progress; no
+final FPS or end-to-end lighting result is claimed yet.
+
+Indirect geometry had the same boundary problem: preparing its pages at
+recording did not pick up a transform completed before submission. An
+additional authored GPU regression through the normal build-preparation path
+read zeros before the fix and the expected scale and translation afterward.
+`LEONIDA_BVH_INPUTS=1` now retains the validated input ranges and refreshes
+arena-backed inputs at submission. Their CPU reads are declared to the copy
+planner, and ordinary buffer inputs keep their existing shadow refresh.
+All eight address-memory tests pass with these fixes combined on the same
+RTX 5090 / NVIDIA 580.173.02 / Proton 11.0 setup.

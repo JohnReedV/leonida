@@ -645,7 +645,7 @@ impl Memory {
             // Anything else: what came since its page was first taken.
             for page in page..=(address + VIEW - 1) / PAGE {
                 if self.pages.get(&page).is_some_and(|h| h.born + YOUNG >= self.frame) {
-                    self.take(page, 0, PAGE as usize, false);
+                    self.take_landed(page, 0, PAGE as usize, false);
                 }
             }
             return;
@@ -683,7 +683,7 @@ impl Memory {
         for page in page..=last {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+            self.take_landed(page, from as usize, to as usize, true);
         }
         self.stats.packed += 1;
     }
@@ -704,8 +704,28 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
-        self.take(page, 0, PAGE as usize, true);
+        self.take_landed(page, 0, PAGE as usize, true);
+        if self.full_headers {
+            self.directory.1.update(self.entry(page) as usize, 8);
+        }
         true
+    }
+
+    /// A submission-time reload must also reach the copy's upload staging.
+    /// Its ordinary refresh may already have run before this host callback.
+    /// Updating these ranges here keeps the reload in submission order without
+    /// introducing a GPU wait or invalidating unrelated copies' refreshes.
+    fn take_landed(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+        self.take(page, from, to, whole);
+        if self.full_headers {
+            self.upload_taken(page, from, to);
+        }
+    }
+
+    fn upload_taken(&self, page: u64, from: usize, to: usize) {
+        if let Some(held) = self.pages.get(&page) {
+            self.copies[held.copy].update(held.at + from, to - from);
+        }
     }
 
     /// Bytes `from..to` of `page` from title memory into its arena's page, at
@@ -1041,10 +1061,11 @@ pub(crate) fn ready(
         }
     }
     for &at in geometry {
-        if !m.geometry(at) {
+        let Some(ranges) = m.geometry(at) else {
             tracing::warn!("builder geometry inputs could not be prepared; dispatch withheld");
             return None;
-        }
+        };
+        m.geometry_on_submit(list, ranges);
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
@@ -1367,6 +1388,87 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_structure_is_uploaded_before_its_first_dispatch() {
+        const CHILD: &str = "LEONIDA_TEST_STREAMED_STRUCTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "memory::tests::streamed_structure_is_uploaded_before_its_first_dispatch",
+                    "--exact", "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LEONIDA_BVH_RELOAD", "1")
+                .env("LEONIDA_REFRESH_FRONT", "1")
+                .status()
+                .expect("isolated streamed-structure regression");
+            assert!(status.success(), "streamed-structure child failed: {status}");
+            return;
+        }
+        let Some(host) = host() else {
+            eprintln!("streamed structure: no host GPU");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("streamed structure: no descriptor heap");
+            return;
+        };
+        let Some(memory) = Memory::new() else {
+            eprintln!("streamed structure: no address-memory buffers");
+            return;
+        };
+        *MEMORY.lock().unwrap() = Some(memory);
+        let title = crate::upload::reserve(3 * PAGE as usize).unwrap() as u64;
+        let first = [0x8102_0006u32, 1, 17, 1];
+        let second = [0x8102_0006u32, 2048, 18, 1];
+        // SAFETY: our committed, aligned page holds the authored header.
+        unsafe {
+            std::ptr::copy_nonoverlapping(first.as_ptr(), title as *mut u32, first.len());
+        }
+        let list = host.new_list().unwrap();
+        let inputs = Inputs {
+            addresses: &[title], written: &[title], constants: &[], geometry: &[],
+        };
+        assert!(ready(&list, &heap, inputs, Use::Builds { back: false }, None).is_some());
+        let (copy, offset, directory) = {
+            let held = MEMORY.lock().unwrap();
+            let memory = held.as_ref().unwrap();
+            let copy = memory.copies[memory.copy_of(title / PAGE).unwrap()].clone();
+            // SAFETY: the live directory is locked.
+            let offset = unsafe { memory.entry(title / PAGE).add(1).read() } as u64;
+            assert!(memory.copy_of(title / PAGE + 1).is_none());
+            (copy, offset, memory.directory.1.clone())
+        };
+        let (readback, mapped) = host.shared_buffer(24).unwrap();
+        // Streaming completes after recording and before submission.
+        // SAFETY: our page and both GPU buffers remain live and in range.
+        unsafe {
+            std::ptr::copy_nonoverlapping(second.as_ptr(), title as *mut u32, second.len());
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, 0, &copy.buffer, offset, 16);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &directory.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(
+                &readback, 16, &directory.buffer, (title / PAGE + 1) * 8, 8,
+            );
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &directory.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: the readback has completed and holds six dwords.
+        let got = unsafe { std::slice::from_raw_parts(mapped.cast::<u32>(), 6) };
+        assert_eq!(&got[..4], second);
+        assert_ne!(got[4] & !MEMORY_READ_ONLY, 0, "new page visible to the first dispatch");
+    }
 
     /// A fresh packed payload at a recently used address must replace the GPU's
     /// unpacked bytes, even when its version and allocation size did not change.
