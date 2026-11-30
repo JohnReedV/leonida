@@ -2758,10 +2758,18 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
             _ => format!(" (the last at {at:#x}, code {code:#x})"),
         }
     };
+    let soft_writes = SOFT_WRITES[0].swap(0, Ordering::Relaxed);
+    let soft_write_mb = SOFT_WRITES[1].swap(0, Ordering::Relaxed) >> 20;
+    let direct_writes = if soft_writes > 0 {
+        format!("; {soft_writes} direct writes to soft views ({soft_write_mb} MB)")
+    } else {
+        String::new()
+    };
     Some(format!(
         "title views kept in the books alone (LEONIDA_SOFT_VIEWS), last {seconds} s: {} noted with no view of the host's ({} by the title's mapping calls, {} by page-mapping copies), \
          {} let go untouched (no map, no unmap); {} made views of the host's: {} by a fault of the title's code{}, {} by a fault of other code{}, \
-         {} asked for by the GPU side, {} by a call of the title's; {} reads of the GPU side served from the pages ({} MB); \
+         {} asked for by the GPU side, {} by a call of the title's; \
+         {} reads of the GPU side served from the pages ({} MB){direct_writes}; \
          guarded in the books: {} blocks, {} more as other views of guarded pages; {now} such views now",
         of(Soft::Noted),
         of(Soft::NotedPool),
@@ -2779,6 +2787,105 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
         guarded[0],
         guarded[1],
     ))
+}
+
+/// DirectStorage VA writes served directly through soft views' section windows:
+/// count and bytes written.
+static SOFT_WRITES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether DirectStorage virtual-address destinations backed wholly by views
+/// in our books alone (`LEONIDA_SOFT_VIEWS`) write through the backing
+/// section windows instead of materializing host views
+/// (`LEONIDA_DSTORAGE_SOFT_WRITE=0`: materialize, as before).
+fn dstorage_soft_write() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("LEONIDA_DSTORAGE_SOFT_WRITE").is_none_or(|v| v != "0")
+    });
+    *ON
+}
+
+/// Resolves `[at, at + len)` when it is wholly covered by views kept in our
+/// books alone ([`LAZY`]), coalescing consecutive pages of each section into
+/// [`PageRuns`]. `None` if any byte lies outside `LAZY` (real host view,
+/// ordinary allocation, or gap).
+fn resolve_soft_in(
+    lazy: &BTreeMap<usize, (usize, Slice)>,
+    at: usize,
+    len: usize,
+) -> Option<PageRuns> {
+    if len == 0 {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let mut cursor = at;
+    let mut runs: Vec<(Slice, usize)> = Vec::new();
+    while cursor < end {
+        let (&base, (size, slice)) = lazy
+            .range(..=cursor)
+            .next_back()
+            .filter(|&(&b, (sz, _))| *sz > 0 && cursor < b.saturating_add(*sz))?;
+        if !base.is_multiple_of(PAGE) || !size.is_multiple_of(PAGE) {
+            return None;
+        }
+        let view_end = base.checked_add(*size)?.min(end);
+        let first_page = (cursor - base) / PAGE;
+        let last_page = (view_end - base).div_ceil(PAGE);
+        let n = last_page.checked_sub(first_page)?;
+        if n == 0 || slice.index.checked_add(first_page)?.checked_add(n)? > slice.section.pages {
+            return None;
+        }
+        let next = Slice {
+            section: slice.section.clone(),
+            index: slice.index + first_page,
+        };
+        match runs.last_mut() {
+            Some((prev, count))
+                if Arc::ptr_eq(&prev.section, &next.section) && prev.index + *count == next.index =>
+            {
+                *count += n;
+            }
+            _ => runs.push((next, n)),
+        }
+        cursor = view_end;
+    }
+    Some(PageRuns {
+        runs,
+        within: at % PAGE,
+        len,
+    })
+}
+
+/// Resolves a DirectStorage virtual-address destination `[at, at + len)` into
+/// [`PageRuns`] when wholly covered by soft views ([`LAZY`]), so the transfer
+/// writes directly through the backing section windows without materializing
+/// host views (`MapViewOfFile3` / `UnmapViewOfFile2`).
+pub(crate) fn resolve_soft(at: usize, len: usize) -> Option<PageRuns> {
+    if len == 0 || !dstorage_soft_write() || !maybe_lazy(at, len) {
+        return None;
+    }
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    let runs = resolve_soft_in(&lazy, at, len)?;
+    SOFT_WRITES[0].fetch_add(1, Ordering::Relaxed);
+    SOFT_WRITES[1].fetch_add(len as u64, Ordering::Relaxed);
+    Some(runs)
+}
+
+#[cfg(test)]
+pub(crate) fn map_soft_for_test(address: *mut c_void, pages: &[usize]) -> *mut c_void {
+    map_pages(address, pages.len(), pages.as_ptr(), true)
+}
+
+#[cfg(test)]
+pub(crate) fn unmap_soft_for_test(address: *mut c_void, n: usize) -> *mut c_void {
+    map_pages(address, n, std::ptr::null(), true)
+}
+
+#[cfg(test)]
+pub(crate) fn is_soft_for_test(at: usize) -> bool {
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    lazy.range(..=at)
+        .next_back()
+        .is_some_and(|(&base, &(size, _))| at < base.saturating_add(size))
 }
 
 /// Takes the view at `at` out of [`LAZY`]; whether it was lazy.
@@ -4477,6 +4584,99 @@ mod tests {
         // One page of several is still one run.
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn resolve_soft_in_coalesces_adjacent_views_and_rejects_gaps() {
+        let (a, b) = (allocate(3), allocate(1));
+        let slices: Vec<Slice> = {
+            let table = page_table();
+            [a[0], a[1], a[2], b[0]]
+                .iter()
+                .map(|p| table.pages.get(p).cloned().expect("known page"))
+                .collect()
+        };
+        let mut lazy = BTreeMap::new();
+        let base = 0x1000_0000usize;
+        // Two adjacent views showing consecutive pages of section `a`, followed
+        // by a separate section `b`, then a gap, then `a[2]`.
+        lazy.insert(base, (PAGE, slices[0].clone()));
+        lazy.insert(base + PAGE, (PAGE, slices[1].clone()));
+        lazy.insert(base + 2 * PAGE, (PAGE, slices[3].clone()));
+        lazy.insert(base + 4 * PAGE, (PAGE, slices[2].clone()));
+
+        let runs = resolve_soft_in(&lazy, base + 123, 2 * PAGE + 200).expect("covered");
+        assert_eq!(runs.within, 123);
+        assert_eq!(runs.len, 2 * PAGE + 200);
+        assert_eq!(runs.runs.len(), 2, "a[0..2] coalesced, then b[0]");
+        assert_eq!(runs.runs[0].1, 2);
+        assert!(Arc::ptr_eq(&runs.runs[0].0.section, &slices[0].section));
+        assert_eq!(runs.runs[0].0.index, slices[0].index);
+        assert_eq!(runs.runs[1].1, 1);
+        assert!(Arc::ptr_eq(&runs.runs[1].0.section, &slices[3].section));
+
+        // Sub-range entirely inside the first two views coalesces into one run.
+        let single = resolve_soft_in(&lazy, base + 4096, PAGE).expect("covered");
+        assert_eq!(single.within, 4096);
+        assert_eq!(single.runs.len(), 1);
+        assert_eq!(single.runs[0].1, 2);
+
+        // Gaps, partial coverage, zero length, and address overflow return None.
+        assert!(resolve_soft_in(&lazy, base, 0).is_none());
+        assert!(resolve_soft_in(&lazy, base - 1, PAGE).is_none());
+        assert!(resolve_soft_in(&lazy, base + 2 * PAGE, 2 * PAGE).is_none());
+        assert!(resolve_soft_in(&lazy, base + 3 * PAGE, PAGE).is_none());
+        assert!(resolve_soft_in(&lazy, usize::MAX - 8, 16).is_none());
+
+        assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn resolve_soft_writes_through_section_windows_without_materializing() {
+        let (a, b) = (allocate(2), allocate(1));
+        let mapped = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!mapped.is_null());
+        let base = mapped as usize;
+        // Map 3 soft pages across two sections, leaving the 4th page unmapped.
+        assert_eq!(map_soft_for_test(mapped, &[a[0], a[1], b[0]]), mapped);
+        assert!(is_soft_for_test(base) && is_soft_for_test(base + 2 * PAGE));
+
+        // Extending into the unmapped 4th page must not resolve.
+        assert!(resolve_soft(base, 3 * PAGE + 1).is_none());
+
+        let payload: Vec<u8> = (0..2 * PAGE + 128).map(|i| (i * 13 % 251) as u8).collect();
+        let runs = resolve_soft(base + 50, payload.len()).expect("wholly soft");
+        assert_eq!(runs.runs.len(), 2);
+        assert!(runs.write(&payload));
+        runs.written(payload.len());
+
+        // Views stayed in LAZY (never materialized into host views).
+        assert!(is_soft_for_test(base));
+        assert!(is_soft_for_test(base + 2 * PAGE));
+
+        // Bytes landed in the backing physical pages and read back via soft_read.
+        let mut back = vec![0u8; 3 * PAGE];
+        let mut off = 0;
+        while off < back.len() {
+            let (hit, n) = soft_read(base + off, back[off..].as_mut_ptr(), back.len() - off);
+            assert!(hit && n > 0);
+            off += n;
+        }
+        assert!(back[..50].iter().all(|&byte| byte == 0));
+        assert_eq!(back[50..50 + payload.len()], payload);
+        assert!(back[50 + payload.len()..].iter().all(|&byte| byte == 0));
+        assert_eq!(page_bytes(a[0])[50..], payload[..PAGE - 50]);
+
+        assert_eq!(unmap_soft_for_test(mapped, 4), mapped);
+        assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 }

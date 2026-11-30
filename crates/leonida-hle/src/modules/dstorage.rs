@@ -1723,6 +1723,12 @@ fn into_destination(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        // When the destination is wholly backed by soft views (`LEONIDA_SOFT_VIEWS`),
+        // write straight into their backing section windows instead of materializing
+        // host views via `kernel_writing`.
+        if let Some(runs) = super::xmem::resolve_soft(request.destination as usize, len) {
+            return into_pages(Dest::Runs(&runs), len, &mut fill);
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2790,5 +2796,84 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn memory_destination_into_soft_views_writes_without_materializing() {
+        use super::super::xmem;
+        const PAGE: usize = 64 * 1024;
+        let allocate = |n: usize| -> Vec<usize> {
+            let (mut pages, mut got) = (vec![0usize; n], n);
+            assert_eq!(
+                xmem::XMemAllocatePhysicalPages(0, &mut got, pages.as_mut_ptr()),
+                1
+            );
+            assert_eq!(got, n);
+            pages
+        };
+        let (a, b) = (allocate(2), allocate(1));
+        let pages = [a[0], a[1], b[0]];
+        let soft = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            0x2000 | 0x2040_0000, // reserve, 64 KiB pages
+            0,
+            0x04,
+        );
+        assert!(!soft.is_null());
+        assert_eq!(xmem::map_soft_for_test(soft, &pages), soft);
+        let base = soft as usize;
+
+        let plain = pattern(2 * PAGE + 256);
+        let packed = compress_zlib(&plain);
+        let (queue, array) = (new_queue(1), status_array(1));
+        // Uncompressed VA write to offset 32, then ZLIB VA write to offset 64.
+        let raw = request(
+            MEMORY_SOURCE,
+            (base + 32) as *mut c_void,
+            64,
+            plain.as_ptr().cast(),
+            0,
+            64,
+        );
+        let compressed = request(
+            ZLIB | MEMORY_SOURCE,
+            (base + 128) as *mut c_void,
+            plain.len(),
+            packed.as_ptr().cast(),
+            0,
+            packed.len(),
+        );
+        enqueue(queue, &raw);
+        enqueue(queue, &compressed);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+
+        // Both VA-destination requests stayed on the soft-view fast path.
+        assert!(xmem::is_soft_for_test(base));
+        assert!(xmem::is_soft_for_test(base + 2 * PAGE));
+
+        // Verify the bytes landed in the physical pages through a separate alias.
+        let alias = xmem::XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            0x2000 | 0x2040_0000,
+            0,
+            0x04,
+        );
+        assert!(!alias.is_null());
+        assert_eq!(xmem::XMemMapPhysicalPages(alias, 3, pages.as_ptr()), alias);
+        // SAFETY: all three alias pages are mapped read-write.
+        let seen = unsafe { std::slice::from_raw_parts(alias.cast::<u8>(), 3 * PAGE) };
+        assert!(seen[..32].iter().all(|&byte| byte == 0));
+        assert_eq!(&seen[32..96], &plain[..64]);
+        assert!(seen[96..128].iter().all(|&byte| byte == 0));
+        assert_eq!(&seen[128..128 + plain.len()], &plain[..]);
+
+        assert_eq!(xmem::XMemMapPhysicalPages(alias, 3, std::ptr::null()), alias);
+        assert_eq!(xmem::unmap_soft_for_test(soft, 3), soft);
+        assert_eq!(xmem::XMemFreePhysicalPages(2, a.as_ptr()), 1);
+        assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
 }
