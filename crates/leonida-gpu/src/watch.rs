@@ -2446,15 +2446,20 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     if !aliased.is_empty() {
         let one = open_one_view();
         for block in aliased {
+            let others = crate::inplace::pages_of(block * BLOCK);
+            // Before the first can be written, and before the block's bit
+            // goes: a fault that takes no lock and finds it clear tells none
+            // of them ([`open_unlocked`]).
+            for &other in &others {
+                g.clean.remove(other / BLOCK);
+                PUBLISHED.clear(other / BLOCK);
+            }
             g.unalias(block);
-            for other in crate::inplace::pages_of(block * BLOCK) {
+            if one {
+                continue;
+            }
+            for other in others {
                 let other = other / BLOCK;
-                if one {
-                    // Before the first can be written.
-                    g.clean.remove(other);
-                    PUBLISHED.clear(other);
-                    continue;
-                }
                 g.unalias(other);
                 if !(first..last).contains(&other) && g.protected.contains(other) {
                     blocks.push(other);
