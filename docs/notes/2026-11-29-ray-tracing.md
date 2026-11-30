@@ -249,3 +249,21 @@ the fix the destination was 256. With the fix it is 36,864 for an existing
 host buffer, a registered buffer with no host copy, and ordinary CPU memory.
 The adjacent sentinel remains unchanged in each case. Gameplay correctness
 validation is still in progress; this is not an FPS measurement.
+
+## Geometry inputs changed within a frame
+
+Geometry preparation used the general address-page scan, which checks a page
+only once per frame. A transform written after that scan remained stale for
+a later build in the same frame. The geometry path now compares its exact
+input ranges again on each preparation, retaining neighboring GPU results
+and sending only CPU bytes that changed. This remains part of the opt-in
+`LEONIDA_BVH_INPUTS` path.
+
+An authored GPU readback regression on the RTX 5090 / NVIDIA 580.173.02,
+under Proton 11.0, prepares an identity transform, replaces it with a scale
+and translation, then prepares another build without advancing the frame.
+Before the fix the GPU still reads the identity matrix; afterward it reads
+the replacement. All six address-memory tests pass. The later-room runtime
+check is pending; this test alone does not establish correct lighting.
+The final branch benchmark remains deferred, and unchanged main's existing
+measurement will be reused.

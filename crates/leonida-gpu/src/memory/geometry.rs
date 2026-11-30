@@ -19,7 +19,19 @@ impl Memory {
             return false;
         }
         self.ready(address, len);
-        (address / PAGE..=(end - 1) / PAGE).all(|page| self.copy_of(page).is_some())
+        let pages = address / PAGE..=(end - 1) / PAGE;
+        if !pages.clone().all(|page| self.copy_of(page).is_some()) {
+            return false;
+        }
+        // The ordinary page scan runs once per frame. A later build can name
+        // newly written inputs in a page already scanned for another structure.
+        // Compare these exact bytes again; neighboring GPU results stay intact.
+        for page in pages {
+            let from = address.max(page * PAGE) - page * PAGE;
+            let to = end.min((page + 1) * PAGE) - page * PAGE;
+            self.take(page, from as usize, to as usize, false);
+        }
+        true
     }
 
     /// The builder's structured root SRV contains 48-byte triangle descriptions:
@@ -100,6 +112,65 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_build_reads_the_changed_transform_in_the_same_frame() {
+        let Some(host) = host() else {
+            eprintln!("geometry inputs: no host GPU");
+            return;
+        };
+        let Some(mut memory) = Memory::new() else {
+            eprintln!("geometry inputs: no address-memory buffers");
+            return;
+        };
+        memory.frame = 1;
+        let vertices = crate::upload::reserve(PAGE as usize).unwrap() as u64;
+        let transform = crate::upload::reserve(PAGE as usize).unwrap() as u64 + 64;
+        let mut table = crate::upload::Upload::new(48).unwrap();
+        let address = table.start() as u64;
+        let words = [
+            transform as u32, (transform >> 32) as u32, 0, 6, 0, 3,
+            0, 0, vertices as u32, (vertices >> 32) as u32, 12, 0,
+        ];
+        let first = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let second = [2.0f32, 0.0, 0.0, 3.0, 0.0, 4.0, 0.0, 5.0, 0.0, 0.0, 6.0, 7.0];
+        // SAFETY: the table and transform fit in our live allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), address as *mut u32, words.len());
+            std::ptr::copy_nonoverlapping(first.as_ptr(), transform as *mut f32, first.len());
+        }
+        assert!(memory.geometry(address));
+        // A second build is recorded after the CPU has replaced the transform,
+        // without a present or a new frame between the two preparations.
+        // SAFETY: the transform allocation remains live and writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(second.as_ptr(), transform as *mut f32, second.len());
+        }
+        assert!(memory.geometry(address));
+        let n = memory.copy_of(transform / PAGE).unwrap();
+        // SAFETY: this private memory instance owns its directory entry.
+        let offset = unsafe { memory.entry(transform / PAGE).add(1).read() } as u64
+            + transform % PAGE;
+        let copy = &memory.copies[n].buffer;
+        let (readback, mapped) = host.shared_buffer(48).unwrap();
+        let list = host.new_list().unwrap();
+        memory.bring_up(&list);
+        // SAFETY: both retained buffers contain the copied range and the list is open.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                copy, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&readback, 0, copy, offset, 48);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        // SAFETY: the synchronous submission completed all twelve readback values.
+        let got = unsafe { std::slice::from_raw_parts(mapped.cast::<f32>(), second.len()) };
+        assert_eq!(got, second);
+    }
 
     #[test]
     fn geometry_inputs_are_uploaded_before_the_first_build() {
