@@ -838,6 +838,103 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
     }
 }
 
+/// A spilled compute program, after loading its descriptor, reduces a wave and stores
+/// one record per active thread. Rounded-up host lanes must neither count nor store,
+/// but must remain available for the exchanges between the two host waves.
+#[test]
+fn partial_builder_waves_keep_exchanges_and_bound_their_stores() {
+    let mut words = vec![
+        0xBE8E_107E, // s_bcnt1_i32_b64 s14, exec
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend([
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+        0x7E04_020E, // v_mov_b32 v2, s14
+        0x7E06_0207, // v_mov_b32 v3, s7
+        0xE074_1000,
+        0x8002_0201, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+    ]);
+    let mut native = native(&words);
+    // The descriptor-table parameter is the fifth dword of the spilled table.
+    for root in &mut native.layout {
+        root.user_data += 16;
+    }
+    native.used[0].user_data += 16;
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 = 2 << 1;
+    }
+    let mut code: Vec<u8> = [
+        0x8701_FF01u32, 0xFF, // s_and_b32 s1, s1, 0xff
+        0xF400_0100, 0xFA00_0010, // s_load_dword s4, s[0:1], 16
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    code.extend_from_slice(&native.code);
+    native.code = code;
+    let p = crate::spill::build(&native).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).unwrap();
+    let was_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_rt = super::TEST_RT_WAVES.replace(Some(true));
+    let result = super::emit(&container, &native, &p, &st, &io, &res);
+    super::TEST_RT_WAVES.set(was_rt);
+    lower::TEST_HOST_WAVE.set(was_wave);
+    let shader = result.unwrap();
+    let limit = shader
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_DISPATCH_THREADS_X))
+        .expect("split builder waves must receive the dispatch thread count");
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("DXIL validator");
+    validator.validate(&mut shader.dxil.clone()).unwrap();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        return;
+    };
+    for count in [0u32, 1, 7, 31, 32, 33, 47, 63, 64] {
+        let mut constants = vec![0; shader.user_data_dwords() as usize];
+        constants[limit.index as usize] = count;
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(constants))],
+                    views: &[View::RawUav(132)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let active = if count == 0 { 64 } else { count };
+        let bits = active.div_ceil(2);
+        let expected = if bits == 32 {
+            u32::MAX
+        } else {
+            (1 << bits) - 1
+        };
+        for (lane, pair) in out[0].chunks_exact(2).enumerate() {
+            let want = if lane < active as usize {
+                [active, expected]
+            } else {
+                [0, 0]
+            };
+            assert_eq!(pair, want, "count {count}, lane {lane}");
+        }
+    }
+}
+
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.
 fn lowered_with_wave(
     native: &NativeProgram,

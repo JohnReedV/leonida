@@ -35,6 +35,8 @@ impl Bool {
 /// What a variable of [`Bools`] stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Atom {
+    /// The initial EXEC bit of a thread-counted dispatch, before explicit EXEC writes.
+    Entry,
     /// The lane's bit of the compare or carry result in this VALU-written
     /// value, before EXEC masking.
     Lane(Value),
@@ -487,7 +489,19 @@ pub fn structure_wide_host(
     wide: &HashSet<usize>,
     host: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
+    structure_entry(program, wide, host, false)
+}
+
+/// A partial dispatch's initial EXEC is distinct from an explicit all-lanes mask.
+/// Host lanes outside the dispatch stay available for cross-wave exchanges.
+pub(crate) fn structure_entry(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+    partial: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.partial = partial;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();
     loop {
@@ -551,6 +565,7 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    partial: bool,
     /// See [`Structured::host_wide`].
     host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
@@ -636,6 +651,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            partial: false,
             host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
@@ -669,7 +685,8 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let entry = if self.partial { self.b.atom(Atom::Entry, 0) } else { Bool::TRUE };
+            self.masks.insert((lo, hi), entry);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =

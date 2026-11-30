@@ -98,3 +98,34 @@ the two new shader GPU tests initially assumed a compatible device existed.
 They now follow the surrounding tests' device-availability handling: validate
 DXIL regardless, and report when GPU execution cannot run. The successful
 hardware readbacks above were measured locally, not on the CI runner.
+
+## Partial builder dispatches
+
+Live before-and-after header checks found six damaged structures among 48
+sampled in the first builder frame. Some were valid after their own unpacking
+stages and damaged before a subsequent dispatch. The CPU headers remained
+valid. These were diagnostic observations on the RTX 5090 and configuration
+above, not an FPS sample.
+
+The thread-counted dispatch path rounded wave64 work to complete host groups
+but deliberately omitted its thread limit on 32-lane hosts: returning early
+would strand the other half at a shared-memory exchange. As a result, the
+builder's partial final wave counted and stored from extra lanes, including
+stores into neighboring structures.
+
+With `LEONIDA_RT_WAVES=1`, those spilled one-dimensional builder programs now
+receive the dispatch count. Structuring distinguishes their initial EXEC
+mask from an explicit all-lanes mask. The physical host lanes remain present
+for exchanges; guest mask reads, saves, restores and stores use the initial
+thread limit. The existing policies for other shaders and explicit guest
+group barriers remain unchanged.
+
+An authored GPU regression first failed because that dispatch limit was
+missing. With the change, it checks nine counts around both host-wave
+boundaries, numeric active-lane counts, a whole-wave reduction, and untouched
+output beyond the active threads. All 15 wave-control tests passed on the
+RTX 5090. The private builder corpus still emits 52/52 programs; 229 native
+shader tests and both Windows-target clippy configurations also pass. A repeat
+live diagnostic found no damaged header among 48 sampled structures (2,232
+before-and-after samples), with all 53 builder pipelines active. Memory-page
+misses remain; lighting and the longer gameplay run are still being checked.
