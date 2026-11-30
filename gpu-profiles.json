@@ -93,6 +93,13 @@
       "env": { "LEONIDA_TEXTURE_KEEP": "1" }
     },
     {
+      "name": "nvidia-dynamic-slots",
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "Not measured in this tree. Upstream VIctory-NVIDIA d7c2d8a7 (the commit names no card, CPU or driver; that fork targets NVIDIA cards, whose view heaps are capped at 1,000,000): with 262,144 dynamic slots up to 1,900 draws were dropped in five seconds as a new area streamed in (see-through patches on the character, a ghosted picture); with 393,216 none on the same recorded walk. Each slot added is one title slot fewer kept in place (606,783 left), and an older figure in descriptor/host.rs puts the title's highest slot seen at about 720,000, so try it and report dropped draws and the picture with and without it. See docs/notes/2026-11-30-capped-dynamic-slots.md.",
+      "env": { "LEONIDA_DYNAMIC_SLOTS": "393216" }
+    },
+    {
       "name": "nvidia-swap",
       "presets": ["proton"],
       "opt_in": true,
