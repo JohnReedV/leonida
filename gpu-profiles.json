@@ -161,6 +161,23 @@
       }
     },
     {
+      "name": "ray-tracing",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, Series X at 3840x2160, intro and first gameplay room, 2026-11-29. All 53 builder pipelines active; a room snapshot traversed 488,803 bottom-level nodes without missing nodes, invalid bounds, invalid vertices or zero child links. One completed warm-cache comparison against main 5d7cacf8: opening 3.78 -> 2.82 FPS (264.45 -> 354.90 ms/frame), first room 5.22 -> 6.85 FPS (191.46 -> 146.09 ms/frame). The tester accidentally closed the earlier attempt; the requested rerun completed 1,000 world frames. The room improvement includes fewer long stalls; one pair does not establish a repeatable gain. See docs/notes/2026-11-29-ray-tracing.md. Opt-in; other cards and later scenes are unmeasured. Disables the ambient-light substitutes while the title's ray-traced passes run.",
+      "env": {
+        "LEONIDA_VIEW_ADDRS": "1",
+        "LEONIDA_RT_WAVES": "1",
+        "LEONIDA_BVH_BUILDER": "1",
+        "LEONIDA_BVH_RELOAD": "1",
+        "LEONIDA_BVH_INPUTS": "1",
+        "LEONIDA_BVH_COPIES": "1",
+        "LEONIDA_BVH_QUARANTINE": "0",
+        "LEONIDA_AMBIENT": "0",
+        "LEONIDA_AMBIENT_SPECULAR": "0"
+      }
+    },
+    {
       "name": "dlss",
       "opt_in": true,
       "match": {},

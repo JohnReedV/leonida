@@ -1,9 +1,10 @@
 # R-1: restore the address, builder and traversal path
 
-Independent implementation in progress on main `5d7cacf8`, at the tester's
-request. Scope: correct descriptor address handling, complete structure
-building and traversal, and validate real ray-traced lighting in the intro
-and first gameplay room. R-1 remains open until that works end to end.
+Independent implementation on main `5d7cacf8`, at the tester's request.
+Computed descriptor addresses, structure building and exact traversal now run
+in the tested intro and first room through the opt-in `ray-tracing` profile.
+The room's active structures pass the integrity walk below. R-1 remains open
+for streaming misses, broader lighting validation and frame-time cost.
 
 PR #22 and its review identify relevant address-handling pitfalls, but its
 older implementation is not being applied. Current main already decodes
@@ -14,8 +15,8 @@ to investigate, not proof of current behavior.
 
 New behavior will remain behind an off-by-default switch during validation.
 Tests use authored inputs. All game inputs, logs, captures and converted
-shaders remain outside the repository. No performance or lighting improvement
-is claimed yet. Investigation and implementation are AI-assisted.
+shaders remain outside the repository. The completed comparison and its limits are at the end of this note.
+Investigation and implementation are AI-assisted.
 
 ## Descriptor addresses
 
@@ -324,4 +325,84 @@ using Proton 11. The expanded checks cover 19 cases: two-, three- and
 four-word reads, reads ending at or beginning on a page boundary, separate
 GPU buffers with nonzero mapping offsets, and carry into the high address
 word. Inputs are constructed by the tests, with no game-derived fixtures.
-The broader shader suite and normal-execution room validation are pending.
+Native Windows CI passed workspace tests and both clippy configurations at
+`f9e2b41c`. Local Windows-target clippy and repository policy passed too. A
+broad local Proton shader-test sweep reached its 300-second limit; its
+stub-pipeline test also failed because Proton accepted a zero container
+digest. That same failure reproduces in the earlier binary. The local full
+sweep is not counted as a pass.
+
+The normal-execution 680-world-frame run then completed without a stack-size
+override, crash or device loss. Its room snapshot contained 3,429 active
+instances and 306 normal roots. Walking 8,328 top-level and 488,803 bottom-level
+nodes found no missing nodes, invalid bounds, invalid vertex coordinates or
+zero child links. The walk reached all referenced active children without
+hitting its analysis limit. The ambient-light substitutes were disabled.
+The room's character, walls, window and bunk were visible. This establishes
+the tested room's structure integrity; it does not validate every later scene.
+
+The subsequent clean benchmark attempt stopped after its 660-frame capture.
+The tester later confirmed accidentally closing it. Device-loss and driver
+timeout diagnostics were recorded during that interrupted attempt; it is
+not evidence of an unexplained gameplay failure and supplies no FPS result.
+The unchanged main result is retained, with no additional main run.
+
+
+## Completed branch comparison
+
+At the tester's request, the clean benchmark was repeated after the interrupted
+attempt above, with the production runtime and all additional diagnostic
+instrumentation disabled. No runtime code changed between those attempts.
+The repeat completed 1,000 world frames without a stack-size override,
+stack overflow, crash or device loss. A separate breadcrumb diagnostic also
+completed 1,000 frames; it is not used for performance figures. Descriptor
+validation was stopped at the tester's request before this clean rerun.
+The interrupted attempt is excluded from the completed comparison.
+
+Hardware: RTX 5090, NVIDIA 580.173.02, Core i9-14900KS, 64 GB RAM,
+Pop!_OS 22.04, Proton 11.0. Series X, 3840×2160, Proton profile; both builds
+used #155's production Proton launcher and native GPU-wait fixes, with no
+#156 changes. Both disabled the diffuse/specular ambient-light substitutes.
+Main `5d7cacf8` leaves the builder off; branch runtime `f9e2b41c` enables the
+R-1 paths. The profile added afterward selects those same R-1 settings.
+
+| Interval | Main FPS (ms/frame) | Branch FPS (ms/frame) |
+|---|---:|---:|
+| Opening, world frames 2–80 | 3.78 (264.45) | 2.82 (354.90) |
+| First room, world frames 600–1000 | 5.22 (191.46) | 6.85 (146.09) |
+
+Source: private unattended capture timestamps, completed frames divided by
+elapsed time, one completed warm-cache run per build. Main's unchanged
+existing result was reused; it was not run again. The opening camera differs
+with timing, so its figure is not an identical-workload comparison. The room
+cameras match. Neither measured room interval compiled pipelines, and no
+build or GPU test ran concurrently with either benchmark.
+
+The observed opening rate is 25.5% lower and the room rate is 31.1% higher.
+The room gain includes fewer long stalls: medians of the periodic frame-time
+summaries changed only from 150.15 to 145.60 ms. One successful pair does not
+establish a repeatable 31% improvement, and these rates are not smooth gameplay.
+The branch also does rendering work that main leaves out.
+
+The opening character and room are visible. In the matching room captures,
+the shadowed wall and bunk show more surface detail and the conspicuous blue
+speckling near the lower bunk is reduced. This is an observed change without
+the lighting substitutes, not a pixel-exact comparison with console output.
+The profile remains opt-in; other cards, later scenes and long-session
+stability are unmeasured. First-access address misses still occur while
+streaming. R-1 remains open for that broader work.
+
+
+## Packaged profile validation
+
+The built executable's graphics report was checked on the same RTX 5090
+with `proton` and `proton,ray-tracing`. All nine intended R-1/lighting settings
+came from the new profile; other graphics settings were unchanged. It was
+not selected by Proton alone. All 26 graphics resolver tests, both
+Windows-target clippy configurations and repository policy passed.
+
+The supplementary native Linux core sweep passed 61 tests and failed one
+settings-file cleanup assertion: the non-Windows lock implementation leaves
+its lock file behind. That source is identical to main; the supported native
+Windows workspace suite passed at the tested runtime commit. This Linux
+sweep is not counted as a full pass.
