@@ -274,7 +274,8 @@ If plants or wet ground outdoors turn magenta or purple (seen on NVIDIA), try th
 `bvh-miss` profile: add `bvh-miss` to your `profiles` line the same way, then launch normally.
 The first start after that translates the shaders again, so it stutters for a while. Remove
 `bvh-miss` to turn it off. It loses some light bounced off nearby surfaces, so a few dim rooms
-can look a little darker, and it changes nothing while ray tracing is on (`LEONIDA_BVH_BUILDER=1`).
+can look a little darker. It turns itself off when `LEONIDA_BVH_BUILDER=1` is set, even though
+that switch alone does not light anything yet, so the magenta can come back with it.
 It has not been measured on this project yet. See the
 [note](docs/notes/2026-11-30-bvh-miss.md).
 

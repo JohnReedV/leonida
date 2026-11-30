@@ -298,8 +298,10 @@ thread_local! {
 /// everyone by default) the structures are never built, and the programs that
 /// walk them read whatever lies in their memory: on an RTX 4070 Ti SUPER the
 /// screen-probe traces turned those false hits into magenta light on plants
-/// (VIctory-Neo 0721b91). Never with `LEONIDA_BVH_BUILDER=1`, when the
-/// structures are real. Off by default: light bounced off nearby surfaces is
+/// (VIctory-Neo 0721b91). Never with `LEONIDA_BVH_BUILDER=1`, as in Neo, even
+/// though that switch alone does not make the builder run yet (a run keeps it
+/// off while any of its pipelines is missing), so the walk can still read
+/// unbuilt memory then. Off by default: light bounced off nearby surfaces is
 /// lost, and it was not measured here. Part of the translation: the shader
 /// cache keys on it (`leonida-gpu`'s does, while it is on).
 pub fn bvh_miss() -> bool {

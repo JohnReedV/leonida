@@ -688,7 +688,7 @@ impl Drop for Miss {
 }
 
 #[test]
-fn the_miss_switch_is_opt_in_and_off_while_the_builder_runs() {
+fn the_miss_switch_is_opt_in_and_off_with_the_builder_switch() {
     let s = std::ffi::OsStr::new;
     assert!(!super::bvh_miss_of(None, None));
     assert!(!super::bvh_miss_of(Some(s("0")), None));
