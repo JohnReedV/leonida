@@ -457,6 +457,8 @@ pub fn init(asked: &Asked) -> Available {
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
+        dlss_asked: asked.dlss,
+        no_line: asked.framegen && !line_asked(),
         files_missing,
         dlss_fg_asked: asked.framegen,
         dlss_fg_supported: available.framegen,
@@ -472,6 +474,11 @@ struct Facts {
     adapter: String,
     /// Why DLSS upscaling is not running (`None`: it runs).
     no_dlss: Option<NoDlss>,
+    /// DLSS upscaling was asked for. Frame generation needs it: `leonida run` drops frame
+    /// generation asked for without it before the start sees it.
+    dlss_asked: bool,
+    /// DLSS Frame Generation was asked for without the line of submissions it needs.
+    no_line: bool,
     /// Streamline's files did not load (nothing is known of the card).
     files_missing: bool,
     dlss_fg_asked: bool,
@@ -495,6 +502,58 @@ enum NoDlss {
 }
 
 static FACTS: OnceLock<Facts> = OnceLock::new();
+
+/// Why frame generation asked for at the start does not run, as the start found it; the F1
+/// menu says it in words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FramegenIdle {
+    /// Asked for without DLSS upscaling, which it needs.
+    NeedsDlss,
+    /// NVIDIA's files did not load.
+    DlssFilesMissing,
+    /// DLSS Frame Generation without the line of submissions (SUBMIT ON A THREAD or THIN LISTS).
+    NoLine,
+    /// The card has no DLSS Frame Generation (RTX 40 and up have it).
+    NotThisCard,
+    /// The card has it and Streamline said no: often Windows' hardware GPU scheduling is off.
+    Refused,
+    /// FSR 3 frame generation needs DLSS upscaling, which this card does not give.
+    NoDlssUpscaling,
+    /// AMD's files for FSR 3 frame generation did not load.
+    FsrFilesMissing,
+}
+
+/// Why frame generation asked for at the start does not run. None: the start found nothing
+/// against it (it starts with the game's frames), or nothing is known yet.
+pub(crate) fn framegen_idle() -> Option<FramegenIdle> {
+    FACTS.get().and_then(idle_of)
+}
+
+fn idle_of(f: &Facts) -> Option<FramegenIdle> {
+    use FramegenIdle::*;
+    if !f.dlss_asked {
+        return Some(NeedsDlss);
+    }
+    if f.dlss_fg_supported || f.fsr_loaded {
+        return None;
+    }
+    if f.files_missing {
+        return Some(DlssFilesMissing);
+    }
+    if f.dlss_fg_asked {
+        return Some(if f.no_line {
+            NoLine
+        } else if !dlss_framegen_card(&f.adapter) {
+            NotThisCard
+        } else {
+            Refused
+        });
+    }
+    if f.fsr_needs_dlss {
+        return Some(NoDlssUpscaling);
+    }
+    f.fsr_asked.then_some(FsrFilesMissing)
+}
 
 /// What this card does for frame generation, in a few lines of at most 52
 /// characters: printed at the start and shown on the picture for its first
