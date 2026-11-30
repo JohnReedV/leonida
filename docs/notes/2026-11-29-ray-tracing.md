@@ -143,4 +143,32 @@ The existing barrier exclusion and default-off behavior remain unchanged.
 The regression fails on the previous implementation and passes all five thread
 counts on the RTX 5090 with the change. All 16 wave-control GPU tests pass,
 all 52 private builder programs still translate, and 229 native shader tests
-and both Windows-target clippy checks pass. Combined gameplay is pending.
+and both Windows-target clippy checks pass. The combined candidate completed
+80 world frames without a crash or device loss.
+
+A later diagnostic recorded 96,317 header samples over 1,459 addresses on the
+same RTX 5090. Initial builds were clean. Later invalid headers matched
+addresses the title had reused; the nine CPU/GPU mismatch samples also matched
+subsequent CPU contents. The earlier snapshot counted stale tracker records,
+so those records do not establish another builder overwrite. Missing pages
+and the structures actually referenced by traversal still need validation.
+
+## Streamed replacements
+
+A later trace found packed contents replaced at the same address with the
+same version and allocation size. The old reuse check compared only those
+first eight bytes. It could skip a whole-structure upload within its reuse
+window, leaving the GPU's unpacked flag over newly streamed packed contents.
+
+`LEONIDA_BVH_RELOAD=1` compares the complete fixed header. A changed header
+forces the structure's bytes to be uploaded again, including words unchanged
+on the CPU but modified by the GPU. Replacements of the same size keep their
+pages, so the reload does not reset neighboring structures. The existing
+reuse timeout remains; the switch is off by default.
+
+An authored GPU test uploads a structure, changes its flag on the GPU to
+represent unpacking, and replaces the CPU payload without changing version
+or size. The previous code leaves the GPU flag unpacked and fails the
+readback assertion. With the fix, the readback and all three memory tests pass
+on the RTX 5090. The test also checks that unchanged input keeps its unpacked
+GPU state between stages. Gameplay validation is in progress.

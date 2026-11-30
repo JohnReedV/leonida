@@ -139,8 +139,8 @@ struct Packed {
     /// The frame it last did.
     frame: u64,
     len: u64,
-    /// Its first two dwords in title memory.
-    header: u64,
+    /// Its fixed header in title memory; only the first two dwords in legacy mode.
+    header: [u8; 64],
 }
 
 struct Memory {
@@ -162,6 +162,8 @@ struct Memory {
     windows: usize,
     /// Packed structures the builder came to: the frame it last did.
     packed: HashMap<u64, Packed>,
+    /// Compare the full header when recognizing a streamed replacement.
+    full_headers: bool,
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
@@ -245,6 +247,9 @@ impl Memory {
             sweep: 0,
             windows: 0,
             packed: HashMap::new(),
+            // LEONIDA_BVH_RELOAD=1: a streamed replacement can have the same version
+            // and size as its predecessor. Off by default while R-1 is validated.
+            full_headers: crate::switch::on("LEONIDA_BVH_RELOAD"),
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
@@ -463,11 +468,9 @@ impl Memory {
 
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
-        let mut header = [0u8; 8];
-        crate::texture::committed(address as *const u8, 8) && {
-            crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-            self.packed.get(&address).is_some_and(|p| p.header == u64::from_le_bytes(header))
-        }
+        self.packed_at(address).is_some_and(|(_, header)| {
+            self.packed.get(&address).is_some_and(|p| p.header == header)
+        })
     }
 
     /// Looks at some of the pages and packed structures again.
@@ -581,15 +584,16 @@ impl Memory {
     }
 
     /// The bytes of a packed structure title memory has at `address` by now,
-    /// and its first two dwords.
-    fn packed_at(&self, address: u64) -> Option<(u64, u64)> {
+    /// and the header used to recognize a replacement at the same address.
+    fn packed_at(&self, address: u64) -> Option<(u64, [u8; 64])> {
         if address & 0xFF != 0 {
             return None;
         }
-        let mut header = [0u8; 8];
-        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
-        let header = u64::from_le_bytes(header);
-        Some((packed_len(header)?, header))
+        let mut header = [0u8; 64];
+        let bytes = if self.full_headers { header.len() } else { 8 };
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, bytes, false);
+        let size = u64::from_le_bytes(header[..8].try_into().unwrap());
+        Some((packed_len(size)?, header))
     }
 
     /// At the submission of a list whose builder dispatch was given `address`
@@ -617,8 +621,12 @@ impl Memory {
             if known.header == header && soon {
                 return;
             }
-            if known.header != header {
+            if known.len != len || !self.full_headers && known.header != header {
                 self.gone(address);
+            } else {
+                // Keep the page and its other structures. Only this allocation's
+                // packed bytes must replace what the GPU previously unpacked.
+                known.header = header;
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -1311,6 +1319,83 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh packed payload at a recently used address must replace the GPU's
+    /// unpacked bytes, even when its version and allocation size did not change.
+    #[test]
+    fn reused_packed_structure_reloads_unchanged_header_words() {
+        let Some(host) = host() else {
+            eprintln!("packed structure reload: no host GPU");
+            return;
+        };
+        let Some(mut memory) = Memory::new() else {
+            eprintln!("packed structure reload: no address-memory buffers");
+            return;
+        };
+        memory.full_headers = true;
+        memory.frame = 10;
+        assert!(memory.another());
+        let title = crate::upload::reserve(PAGE as usize).expect("authored title page");
+        let words = [0x8102_0006u32, 1, 17, 1];
+        // SAFETY: our committed page, at least sixteen bytes and dword aligned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), title as *mut u32, words.len());
+        }
+        memory.ready(title as u64, 128);
+        memory.land(title as u64);
+        let copy = memory.copies[memory.copy_of(title as u64 / PAGE).unwrap()].clone();
+        if !copy.carded() {
+            eprintln!("packed structure reload: no GPU-local arena");
+            return;
+        }
+        let held = &memory.pages[&(title as u64 / PAGE)];
+        let offset = held.at as u64 - copy.span().0;
+        let (readback, mapped) = host.shared_buffer(16).expect("header readback");
+        let read = |memory: &Memory| {
+            let list = host.new_list().unwrap();
+            memory.bring_up(&list);
+            // SAFETY: open list and live buffers, with sixteen bytes at both offsets.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 0, &copy.buffer, offset, 16);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &copy.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+            // SAFETY: mapped readback after synchronous completion, sixteen bytes.
+            unsafe { std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec() }
+        };
+        assert_eq!(read(&memory), words);
+        let (unpacked, from) = host.shared_buffer(4).unwrap();
+        // SAFETY: four-byte upload mapping, no GPU use yet.
+        unsafe { from.cast::<u32>().write(0x8002_0006) };
+        let list = host.new_list().unwrap();
+        // SAFETY: open list, four-byte upload and an in-range destination.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&copy.buffer, offset, &unpacked, 0, 4);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &copy.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        memory.land(title as u64);
+        assert_eq!(read(&memory)[0], 0x8002_0006);
+        memory.frame += 1;
+        // SAFETY: a different authored payload in the same committed title allocation.
+        unsafe { (title as *mut u32).add(2).write(23) };
+        crate::watch::wrote(title + 8, 4);
+        memory.ready(title as u64, 128);
+        memory.land(title as u64);
+        assert_eq!(read(&memory), [0x8102_0006, 1, 23, 1]);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {
