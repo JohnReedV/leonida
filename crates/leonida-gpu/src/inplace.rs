@@ -535,6 +535,24 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// Whether any byte of the range belongs to a section view in the runtime's
+/// current records. A range containing a view cannot be one private
+/// write-watched reservation. This does not say that any byte is unchanged.
+pub(crate) fn overlaps_view(at: usize, len: usize) -> bool {
+    overlaps_view_in(&views().views, at, len)
+}
+
+fn overlaps_view_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    if at >= end {
+        return false;
+    }
+    views
+        .range(..end)
+        .next_back()
+        .is_some_and(|(&base, &(bytes, _, _))| base.saturating_add(bytes) > at)
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
@@ -1312,6 +1330,38 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn write_watch_excludes_views_even_after_a_hole() {
+        let views = BTreeMap::from([(2 * K64, (K64, 1, 0)), (5 * K64, (2 * K64, 2, 0))]);
+        for (at, len, expected) in [
+            (0, 2 * K64, false),
+            (2 * K64, 0, false),
+            (2 * K64, 1, true),
+            (3 * K64 - 1, 1, true),
+            (3 * K64, 2 * K64, false),
+            (3 * K64, 2 * K64 + 1, true),
+            (0, 8 * K64, true),
+            (7 * K64, K64, false),
+            (usize::MAX - K64, 2 * K64, false),
+        ] {
+            assert_eq!(overlaps_view_in(&views, at, len), expected, "{at}+{len}");
+        }
+    }
+
+    #[test]
+    fn write_watch_view_overlap_matches_a_linear_scan() {
+        let views = BTreeMap::from([(10, (5, 1, 0)), (15, (7, 2, 0)), (30, (20, 3, 0))]);
+        for at in 0..60 {
+            for len in 0..60 {
+                let expected = len != 0
+                    && views.iter().any(|(&base, &(bytes, _, _))| {
+                        at < base + bytes && base < at + len
+                    });
+                assert_eq!(overlaps_view_in(&views, at, len), expected);
+            }
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

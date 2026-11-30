@@ -259,8 +259,29 @@ thread_local! {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    kernel_written_with(first, last, mapped_watch())
+}
+
+/// `LEONIDA_WATCH_MAPPED=1` bypasses kernel queries for ranges containing a
+/// section view already recorded by the runtime. Such memory cannot have
+/// MEM_WRITE_WATCH. Returning None still sends the caller through its normal
+/// guard or full-copy fallback; no range is marked clean here. Off by default.
+fn mapped_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_WATCH_MAPPED").is_some_and(|v| v == "1"))
+}
+
+fn kernel_written_with(first: usize, last: usize, mapped: bool) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // Consult current mappings, not a cached failed query: addresses can be
+    // reused for private write-watched allocations after a view is unmapped.
+    // A concurrent remap can only select the conservative fallback.
+    if mapped && crate::inplace::overlaps_view(first * PAGE, (last - first) * PAGE) {
+        #[cfg(feature = "diagnostics")]
+        tally(13, 1);
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -1330,6 +1351,70 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// `LEONIDA_KNOWN_PLACEHOLDERS=1` also recognizes placeholders from successful
+/// runtime reservations. Proton does not implement MemoryRegionInformationEx,
+/// so the OS query alone never lets its absent blocks become known holes.
+/// Off by default; ordinary reservations still need the OS's answer.
+fn known_placeholders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_KNOWN_PLACEHOLDERS").is_some_and(|v| v == "1")
+    }) && known_holes()
+}
+
+/// Address ranges reserved as placeholders by the runtime. A mapped view may
+/// replace part of one; only a block the OS has just confirmed uncommitted is
+/// allowed to use this proof. Ordinary allocation and release discard it.
+#[derive(Default)]
+struct Placeholders(BTreeMap<usize, usize>);
+
+impl Placeholders {
+    fn contains(&self, at: usize, len: usize) -> bool {
+        let Some(end) = at.checked_add(len).filter(|&end| at < end) else {
+            return false;
+        };
+        self.0.range(..=at).next_back().is_some_and(|(_, &to)| end <= to)
+    }
+
+    fn forget(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let overlaps: Vec<(usize, usize)> = self
+            .0
+            .range(..to)
+            .filter(|(_, end)| **end > from)
+            .map(|(&at, &end)| (at, end))
+            .collect();
+        for (at, end) in overlaps {
+            self.0.remove(&at);
+            if at < from {
+                self.0.insert(at, from);
+            }
+            if to < end {
+                self.0.insert(to, end);
+            }
+        }
+    }
+
+    fn insert(&mut self, at: usize, len: usize) {
+        let Some(end) = at.checked_add(len).filter(|&end| at < end) else {
+            return;
+        };
+        self.forget(at, end);
+        self.0.insert(at, end);
+    }
+}
+
+/// A successful MEM_RESERVE_PLACEHOLDER allocation. Splitting, joining and
+/// replacing its pages with section views preserve this reservation proof;
+/// allocating ordinary memory or freeing the address space does not.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if known_placeholders() {
+        guards().placeholders.insert(at, len);
+    }
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
@@ -1382,6 +1467,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let mut g = guards();
+    g.placeholders.forget(at, at.saturating_add(len));
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
@@ -1452,7 +1538,7 @@ fn published(start: usize, end: usize) -> bool {
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
 /// 4 KiB pages they found written.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
@@ -1461,7 +1547,7 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 14] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -1662,6 +1748,8 @@ fn hot() -> Option<std::time::Duration> {
 }
 
 struct Guards {
+    /// Reservations made by the runtime, including their currently mapped parts.
+    placeholders: Placeholders,
     /// Blocks we made read-only.
     protected: Blocks,
     /// Of those, the ones not written since a copy took them.
@@ -1741,6 +1829,7 @@ impl Guards {
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
+    placeholders: Placeholders(BTreeMap::new()),
     protected: Blocks::new(),
     clean: Blocks::new(),
     absent: Blocks::new(),
@@ -2315,7 +2404,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if known_holes() && placeholder(block) {
+            if known_holes()
+                && (g.placeholders.contains(block * BLOCK, BLOCK) || placeholder(block))
+            {
                 g.held.insert(block);
             }
         }
@@ -2855,7 +2946,20 @@ pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    // Include a reservation no refresh has seen yet. A zero-length release
+    // frees the current allocation, possibly one split part of the original
+    // placeholder; use the same extent query as for the existing guard notes.
+    let placeholder = if g.placeholders.contains(at, 1) {
+        Some(first)
+    } else {
+        g.placeholders.0.range(at..).next().map(|(&base, _)| base / BLOCK)
+    };
+    let noted = [
+        g.protected.range(first..).next(),
+        g.absent.range(first..).next(),
+        g.foreign.range(first..).next().copied(),
+        placeholder,
+    ];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -2867,6 +2971,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if noted >= end {
         return;
     }
+    g.placeholders.forget(at, end * BLOCK);
     let absent: Vec<usize> = g.absent.range(first..end).collect();
     for block in absent {
         g.absent.remove(block);
@@ -3522,6 +3627,196 @@ mod tests {
         }
     }
 
+    #[test]
+    fn placeholder_records_forget_partial_ranges_without_filling_gaps() {
+        let mut known = Placeholders::default();
+        known.insert(100, 100);
+        known.forget(120, 140);
+        assert!(known.contains(100, 20));
+        assert!(!known.contains(119, 2));
+        assert!(!known.contains(120, 20));
+        assert!(known.contains(140, 60));
+        known.insert(120, 10);
+        assert!(known.contains(120, 10));
+        assert!(!known.contains(129, 2));
+        known.forget(0, 150);
+        assert_eq!(known.0, BTreeMap::from([(150, 200)]));
+        known.forget(180, usize::MAX);
+        assert_eq!(known.0, BTreeMap::from([(150, 180)]));
+        assert!(!known.contains(150, 0));
+        assert!(!known.contains(usize::MAX - 1, 4));
+    }
+
+    #[test]
+    fn placeholder_records_match_a_byte_oracle_after_reuse() {
+        let mut known = Placeholders::default();
+        let mut bytes = [false; 128];
+        let mut seed = 7u32;
+        for _ in 0..1000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let at = seed as usize % bytes.len();
+            let len = (seed as usize >> 8) % (bytes.len() - at + 1);
+            let insert = seed & 0x10000 != 0;
+            if insert {
+                known.insert(at, len);
+            } else {
+                known.forget(at, at + len);
+            }
+            bytes[at..at + len].fill(insert);
+            for (at, &present) in bytes.iter().enumerate() {
+                assert_eq!(known.contains(at, 1), present);
+                if known.contains(at, 8) {
+                    assert!(bytes[at..at + 8].iter().all(|&b| b));
+                }
+            }
+        }
+    }
+
+    fn tracked_placeholder(blocks: usize) -> usize {
+        let p = placeholder(blocks);
+        if known_placeholders() {
+            title_memory_placeholder(p, blocks * BLOCK);
+        } else {
+            // Exercise the same record with the opt-in unset in normal CI.
+            guards().placeholders.insert(p, blocks * BLOCK);
+        }
+        p
+    }
+
+    fn drop_tracked_placeholder(p: usize, blocks: usize) {
+        for block in 0..blocks {
+            let at = p + block * BLOCK;
+            title_memory_freed(at, 0);
+            // SAFETY: each block is its own reservation from `placeholder`.
+            assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        }
+    }
+
+    #[test]
+    fn tracked_placeholder_holes_are_known_and_writers_invalidate_them() {
+        let p = tracked_placeholder(3);
+        let ask = || writes(p, p + 3 * BLOCK, true).unwrap();
+        let known = |block| published(p + block * BLOCK, p + (block + 1) * BLOCK);
+        ask();
+        assert!((0..3).all(known));
+        let writing = kernel_writing(p + BLOCK + 8, 16);
+        ask();
+        assert!(known(0) && !known(1) && known(2));
+        drop(writing);
+        ask();
+        assert!((0..3).all(known));
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping(p, BLOCK);
+            ask();
+            assert!(!known(0));
+        }
+        ask();
+        assert!((0..3).all(known));
+        drop_tracked_placeholder(p, 3);
+    }
+
+    #[test]
+    fn tracked_placeholder_release_forgets_an_unseen_split_allocation() {
+        let p = tracked_placeholder(3);
+        // No guard has seen any of it. A zero-sized release still has to
+        // discard the reservation proof for this split part alone.
+        title_memory_freed(p + BLOCK, 0);
+        {
+            let g = guards();
+            assert!(g.placeholders.contains(p, BLOCK));
+            assert!(!g.placeholders.contains(p + BLOCK, BLOCK));
+            assert!(g.placeholders.contains(p + 2 * BLOCK, BLOCK));
+        }
+        drop_tracked_placeholder(p, 3);
+    }
+
+    #[test]
+    fn tracked_placeholder_replaced_by_private_memory_is_no_known_hole() {
+        use windows_sys::Win32::System::Memory::{MEM_REPLACE_PLACEHOLDER, VirtualAlloc2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let p = tracked_placeholder(1);
+        writes(p, p + BLOCK, true).unwrap();
+        assert!(published(p, p + BLOCK));
+        // SAFETY: replace the test's whole placeholder with private memory.
+        let private = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                p as *mut _,
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(private as usize, p);
+        title_memory_allocated(p, BLOCK);
+        assert!(!published(p, p + BLOCK));
+        assert!(!guards().placeholders.contains(p, BLOCK));
+        if let Some((now, written)) = writes(p, p + BLOCK, true) {
+            assert!(written.contains(&(p / PAGE, now)), "the old hole must be copied");
+        }
+        assert!(!published(p, p + BLOCK));
+        drop_tracked_placeholder(p, 1);
+    }
+
+    #[test]
+    fn tracked_placeholder_mapped_and_unmapped_sees_the_new_contents() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
+            MapViewOfFile3, UnmapViewOfFile2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let p = tracked_placeholder(3);
+        let at = p + BLOCK;
+        writes(p, p + 3 * BLOCK, true).unwrap();
+        assert!(published(p, p + 3 * BLOCK));
+        // SAFETY: a fresh section of one block, owned by this test.
+        let section = unsafe {
+            CreateFileMappingW(
+                -1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        let view = {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping(at, BLOCK);
+            // SAFETY: replace one complete placeholder with the live section.
+            let view = unsafe {
+                MapViewOfFile3(
+                    section, GetCurrentProcess(), at as *const _, 0, BLOCK,
+                    MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0,
+                )
+            };
+            assert_eq!(view.Value as usize, at);
+            title_memory_remapped(at, BLOCK);
+            crate::inplace::title_memory_view(at, BLOCK, section as usize, 0);
+            view
+        };
+        assert!(!published(at, at + BLOCK));
+        let (now, written) = writes(p, p + 3 * BLOCK, true).unwrap();
+        assert!(written.contains(&(at / PAGE, now)));
+        // SAFETY: the mapped view; the usual write handler opens its guard.
+        unsafe { (at as *mut u8).write_volatile(37) };
+        let (now, written) = writes(p, p + 3 * BLOCK, true).unwrap();
+        assert!(written.contains(&(at / PAGE, now)));
+        {
+            let _changing = title_memory_remapping();
+            title_memory_unmapping(at, BLOCK);
+            // SAFETY: restore the test's placeholder, retaining its address.
+            assert_ne!(unsafe {
+                UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER)
+            }, 0);
+        }
+        writes(p, p + 3 * BLOCK, true).unwrap();
+        assert!(published(p, p + 3 * BLOCK));
+        // SAFETY: the view is gone and this test owns the handle.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
+        drop_tracked_placeholder(p, 3);
+    }
+
     /// A refresh during a change of mapping guards nothing the runtime has
     /// begun to unmap: no note of it stays behind.
     #[test]
@@ -3996,6 +4291,51 @@ mod tests {
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
     }
 
+    #[test]
+    fn bypassing_mapped_write_watch_keeps_alias_writes_visible() {
+        let (section, one, two) = two_views(BLOCK);
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, false), None);
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, true), None);
+        assert!(guard(one, one + BLOCK).unwrap().contains(&(one / PAGE)));
+        // SAFETY: a writable alias; the normal handler opens any guard.
+        unsafe { (two as *mut u8).write_volatile(37) };
+        assert_eq!(kernel_written_with(one / PAGE, one / PAGE + 1, true), None);
+        assert!(guard(one, one + BLOCK).unwrap().contains(&(one / PAGE)));
+        drop_views(section, &[one, two], BLOCK);
+        assert!(!crate::inplace::overlaps_view(one, BLOCK));
+        assert!(!crate::inplace::overlaps_view(two, BLOCK));
+    }
+
+    #[test]
+    fn bypassing_mapped_write_watch_does_not_cache_an_address_or_reset_writes() {
+        // SAFETY: a private allocation owned by this test, released below.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        let first = at / PAGE;
+        assert!(kernel_written_with(first, first + 1, true).is_some());
+        // Model the runtime's record during a mapping change. The bypass
+        // must not reset the OS bits, or remember a rejected address after
+        // the runtime removes that record.
+        crate::inplace::title_memory_view(at, BLOCK, usize::MAX, 0);
+        // SAFETY: the test's live writable allocation.
+        unsafe { (at as *mut u8).write_volatile(19) };
+        assert_eq!(kernel_written_with(first, first + 1, true), None);
+        crate::inplace::views_gone(at, BLOCK);
+        let written = kernel_written_with(first, first + 1, true).unwrap();
+        assert!(written.iter().any(|&(page, parts)| page == first && parts & 1 != 0));
+        assert_eq!(kernel_written_with(first, first + 1, true), Some(Vec::new()));
+        title_memory_unmapping(at, BLOCK);
+        // SAFETY: this test owns the allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// The title wrote the pages of a guarded texture through another view
     /// of them: the fault at that view is the guard's to see, and the
     /// guarded view's next check reports the pages written.
@@ -4042,6 +4382,15 @@ mod tests {
     /// as written, and it is guarded as any view from then on.
     #[test]
     fn a_view_in_the_books_alone_is_guarded_there() {
+        check_view_in_books(false);
+    }
+
+    #[test]
+    fn a_tracked_placeholder_with_a_view_in_books_is_not_an_empty_hole() {
+        check_view_in_books(true);
+    }
+
+    fn check_view_in_books(tracked: bool) {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
             MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
@@ -4068,6 +4417,9 @@ mod tests {
             assert_ne!(real, 0);
             (soft, section, real)
         };
+        if tracked {
+            guards().placeholders.insert(soft, SIZE);
+        }
         // As the runtime tells of them: the one in the books first known as
         // such, then told of as mapped.
         IN_BOOKS.lock().unwrap().push((soft, SIZE, 0));
@@ -4124,6 +4476,9 @@ mod tests {
         assert_eq!(guard(soft, soft + SIZE), Some(block(soft, 0)));
         // SAFETY: the bytes went into the section's page.
         assert_eq!(unsafe { ((real + 8) as *const u8).read_volatile() }, 2);
+        if tracked {
+            title_memory_freed(soft, SIZE);
+        }
         for at in [soft, real] {
             title_memory_remapped(at, SIZE);
             // SAFETY: our views.
