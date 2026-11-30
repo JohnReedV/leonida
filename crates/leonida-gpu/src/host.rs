@@ -5994,6 +5994,26 @@ impl Host {
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            // Also include deferred and prelude texture ranges so private
+            // write-watched textures share this submission's single write-watch
+            // asking instead of issuing per-texture kernel queries on workers.
+            for list in runs {
+                let deferred = list.deferred();
+                for step in &deferred.copies {
+                    if let Step::Texture(staging) = step {
+                        let (at, len) = staging.memory();
+                        if len > 0 {
+                            ranges.push((at, at.saturating_add(len)));
+                        }
+                    }
+                }
+                for upload in &deferred.prelude_uploads {
+                    let (at, len) = upload.staging().memory();
+                    if len > 0 {
+                        ranges.push((at, at.saturating_add(len)));
+                    }
+                }
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
