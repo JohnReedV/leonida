@@ -250,7 +250,7 @@ impl HostList {
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => {
+            (None, Some((from, _, offset, _))) => {
                 self.buffer_state(&to.buffer, BUFFER_COPY_DEST);
                 // SAFETY: as above.
                 unsafe { self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64) };
@@ -267,7 +267,7 @@ impl HostList {
             src,
             len,
             shadow: to,
-            from: scratch.map(|s| s.2 as usize),
+            from: scratch.map(|s| s.3 as usize),
         }));
         deferred.title_written();
         self.changed_something();

@@ -3727,7 +3727,17 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
+    #[cfg(test)]
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        self.make_at_inner(index, view, None);
+    }
+
+    /// [`make_at`] appending any replaced resource to `retired`.
+    pub(crate) fn make_at_with(&self, index: u32, view: &View, retired: &mut Vec<ID3D12Resource>) {
+        self.make_at_inner(index, view, Some(retired));
+    }
+
+    fn make_at_inner(&self, index: u32, view: &View, retired: Option<&mut Vec<ID3D12Resource>>) {
         let track_class = !self.image_classes.is_empty()
             && index.checked_sub(self.count).is_some_and(|offset| offset < self.dynamic);
         let mut image_class = None;
@@ -3740,7 +3750,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep_opt(index, kept.flatten(), retired);
         if track_class && let Some(kind) = image_class {
             self.set_image_class(index, kind);
         }
@@ -3751,7 +3761,29 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
+    #[cfg(test)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        self.make_listed_inner(recording, words, index, None)
+    }
+
+    /// [`make_listed`] appending any replaced resource to `retired`.
+    pub(crate) fn make_listed_with(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) -> Option<Listed> {
+        self.make_listed_inner(recording, words, index, Some(retired))
+    }
+
+    fn make_listed_inner(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3799,7 +3831,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
-            self.keep_ref(index, made.kept.as_ref(), None);
+            self.keep_ref(index, made.kept.as_ref(), retired);
             if !self.image_classes.is_empty() && let Some(kind) = made.image_class {
                 self.set_image_class(index, kind);
             }
@@ -3821,6 +3853,15 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.make_null_inner(index, None);
+    }
+
+    /// [`make_null`] appending any replaced resource to `retired`.
+    pub(crate) fn make_null_with(&self, index: u32, retired: &mut Vec<ID3D12Resource>) {
+        self.make_null_inner(index, Some(retired));
+    }
+
+    fn make_null_inner(&self, index: u32, retired: Option<&mut Vec<ID3D12Resource>>) {
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -3829,7 +3870,7 @@ impl HostHeap {
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep_opt(index, None, retired);
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -3861,6 +3902,15 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_opt(index, resource, None);
+    }
+
+    fn keep_opt(
+        &self,
+        index: u32,
+        resource: Option<ID3D12Resource>,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3876,7 +3926,11 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            if let Some(batch) = retired {
+                batch.push(old);
+            } else {
+                crate::host::retire_resource(old);
+            }
         }
     }
 
@@ -3918,10 +3972,33 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
+    #[cfg(test)]
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_inner(index, buffer, offset, len, None);
+    }
+
+    pub(crate) fn raw_at_with(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        self.raw_at_inner(index, buffer, offset, len, Some(retired));
+    }
+
+    fn raw_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) {
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_SRV_CUTS) else {
-            self.null_raw_at(index);
+            self.null_raw_at_inner(index, retired);
             return;
         };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3946,17 +4023,26 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep_ref(index, Some(buffer), None);
+        self.keep_ref(index, Some(buffer), retired);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
+    #[cfg(test)]
     pub(crate) fn null_raw_at(&self, index: u32) {
+        self.null_raw_at_inner(index, None);
+    }
+
+    pub(crate) fn null_raw_at_with(&self, index: u32, retired: &mut Vec<ID3D12Resource>) {
+        self.null_raw_at_inner(index, Some(retired));
+    }
+
+    fn null_raw_at_inner(&self, index: u32, retired: Option<&mut Vec<ID3D12Resource>>) {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep_opt(index, None, retired);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3964,9 +4050,31 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_uav_at_inner(index, buffer, offset, len, None);
+    }
+
+    pub(crate) fn raw_uav_at_with(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        self.raw_uav_at_inner(index, buffer, offset, len, Some(retired));
+    }
+
+    fn raw_uav_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        retired: Option<&mut Vec<ID3D12Resource>>,
+    ) {
         let Some(host) = host() else { return };
         let Some(range) = raw_view_range(buffer, offset, len, &RAW_UAV_CUTS) else {
-            self.null_raw_uav_at(index);
+            self.null_raw_uav_at_inner(index, retired);
             return;
         };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -3994,12 +4102,20 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep_ref(index, Some(buffer), None);
+        self.keep_ref(index, Some(buffer), retired);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        self.null_raw_uav_at_inner(index, None);
+    }
+
+    pub(crate) fn null_raw_uav_at_with(&self, index: u32, retired: &mut Vec<ID3D12Resource>) {
+        self.null_raw_uav_at_inner(index, Some(retired));
+    }
+
+    fn null_raw_uav_at_inner(&self, index: u32, retired: Option<&mut Vec<ID3D12Resource>>) {
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -4024,7 +4140,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep_opt(index, None, retired);
     }
 
     /// The shader-visible handle of slot `index`.
@@ -4045,6 +4161,7 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `LEONIDA_SLOT_HOLDS=0`: only the list holds it, as before.
+    #[cfg(test)]
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         // SAFETY: a live buffer that holds the range.
         let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };

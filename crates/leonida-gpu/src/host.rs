@@ -70,27 +70,9 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-enum Retired {
-    Any(Box<dyn std::any::Any>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
-}
-// SAFETY: what is retired is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, dropped once.
-unsafe impl Send for Retired {}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -472,73 +454,18 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-fn retire_at(count: u64) -> Option<u64> {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
-        return None;
-    }
-    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
-    Some(started)
-}
-
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
-    if let Some(started) = retire_at(1) {
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Any(Box::new(object))));
-    }
-}
-
-/// [`retire`] for a resource.
-pub(crate) fn retire_resource(object: ID3D12Resource) {
-    if let Some(started) = retire_at(1) {
-        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
-    }
-}
-
-/// [`retire_resource`] for a batch, taking `RETIRED` once.
-pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
-    if !objects.is_empty() && let Some(started) = retire_at(objects.len() as u64) {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        retired.extend(objects.into_iter().map(|o| (started, Retired::Resource(o))));
-    }
-}
-
-/// How many submissions later than it could (the last one that may use it
-/// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
-/// were page faults in memory nothing of ours named any more, at no command
-/// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `LEONIDA_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("LEONIDA_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+/// Whether the CPU side of a card-memory host copy can live in plain
+/// demand-paged virtual memory instead of a D3D12 shared buffer: true when
+/// uploads go through [`send::own`] and [`upcheck::on`] is off (so no GPU
+/// command ever reads `Card::staging`), unless `LEONIDA_CARD_CPU_STAGING=0`.
+pub(crate) fn card_cpu_staging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        send::own()
+            && !upcheck::on()
+            && std::env::var_os("LEONIDA_CARD_CPU_STAGING").is_none_or(|v| v != "0")
     })
 }
-
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
-    drop(done);
-}
-
-/// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -2041,10 +1968,11 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// A chunk of upload memory for lists' scratch data: the buffer, its host
+/// GPU base address, and its CPU mapping.
 struct Chunk {
     buffer: ID3D12Resource,
+    gpu: u64,
     data: usize,
 }
 
@@ -2161,10 +2089,13 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
+    // SAFETY: a live upload buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
+        gpu,
         data: data as usize,
     })
 }
@@ -4057,6 +3988,9 @@ pub(crate) mod indirects;
 mod font;
 mod panel;
 mod place;
+mod retire;
+pub(crate) use retire::{retire, retire_resource, retire_resources};
+use retire::{RETIREMENTS, bury, bury_lag};
 mod segments;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -4720,7 +4654,9 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -7618,31 +7554,31 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+        let (_, base_gpu, at, data) = self.scratch_at(len)?;
+        Some((base_gpu + at, data))
     }
 
-    /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
-    /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+    /// [`HostList::scratch`] and the buffer it lies in (plus its base GPU
+    /// address), for a descriptor slot to hold: the slot outlives the list's
+    /// use of it.
+    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        let (buffer, base_gpu, at, data) = self.scratch_at(len)?;
+        Some((buffer, base_gpu, base_gpu + at, data))
     }
 
-    /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
-    /// pointer.
-    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    /// [`HostList::scratch`]: the buffer, its base GPU address, the offset in
+    /// it and the CPU pointer.
+    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
+            // SAFETY: a live upload buffer.
+            let base_gpu = unsafe { buffer.GetGPUVirtualAddress() };
             self.deferred().hold_upload(buffer.clone(), len);
-            return Some((buffer, 0, data));
+            return Some((buffer, base_gpu, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -7659,10 +7595,11 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
+        let chunk = &s.chunks[s.current].0;
+        let (data, base_gpu, buffer) = (chunk.data, chunk.gpu, chunk.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        Some((buffer, base_gpu, at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

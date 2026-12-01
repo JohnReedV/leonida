@@ -562,10 +562,15 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Resources replaced in dynamic descriptor slots while recording this
+    /// list, flushed to [`crate::host::retire_resources`] in batches so
+    /// recording threads do not contend on `RETIRED` once per descriptor.
+    retired: Vec<ID3D12Resource>,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_retired();
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -573,6 +578,18 @@ impl Drop for State {
 }
 
 impl State {
+    fn flush_retired(&mut self) {
+        if !self.retired.is_empty() {
+            crate::host::retire_resources(std::mem::take(&mut self.retired));
+        }
+    }
+
+    fn maybe_flush_retired(&mut self) {
+        if self.retired.len() >= 256 {
+            self.flush_retired();
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -583,6 +600,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.flush_retired();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2346,19 +2364,23 @@ impl State {
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.buffer_offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`leonida_shader::emit::USER_VIEW_BIAS`). (An address
                     // not on 16 bytes got a null view at first: the
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    host.raw_uav_at_with(
+                        index,
+                        &s.buffer,
+                        offset - bias,
+                        s.left(*a).min(limit) + bias,
+                        &mut self.retired,
+                    );
                 }
                 if shadow.is_none() {
-                    host.null_raw_uav_at(index);
+                    host.null_raw_uav_at_with(index, &mut self.retired);
                 }
                 self.root_uav_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
@@ -2368,6 +2390,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             ready(*a, s);
         }
+        self.maybe_flush_retired();
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -2423,16 +2446,14 @@ impl State {
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                        let offset = s.gpu(*a) - base;
+                        let offset = s.buffer_offset(*a);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`leonida_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at_with(index, &s.buffer, offset - bias, s.left(*a) + bias, &mut self.retired);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at_with(index, &s.buffer, offset, s.left(*a), &mut self.retired);
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -2440,11 +2461,12 @@ impl State {
                                 address = format_args!("{a:#x}"),
                                 "a root SRV not on 16 bytes reads zeros"
                             );
-                            host.null_raw_at(index);
+                            host.null_raw_at_with(index, &mut self.retired);
                         }
                     }
-                    None => host.null_raw_at(index),
+                    None => host.null_raw_at_with(index, &mut self.retired),
                 }
+                self.maybe_flush_retired();
                 (index, shadow)
             }
         };
@@ -4834,7 +4856,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_with(recording, words, index, &mut self.retired)
                 {
                     let kind = group
                         .entry(k)
@@ -4884,16 +4906,16 @@ impl State {
                     Some(View::Constant(address, size)) => {
                         // The view shows no more than this, so no more is copied.
                         let size = size.min(crate::descriptor::host::CONSTANT_MOST);
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                        let Some((buffer, buffer_gpu, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                            host.make_null_with(index, &mut self.retired);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at_with(index, &buffer, buffer_gpu, gpu, size, &mut self.retired);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at_with(index, &view, &mut self.retired);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4915,13 +4937,14 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        host.make_null_with(index, &mut self.retired);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
+            self.maybe_flush_retired();
             made.push((slot, first * 32));
         }
         made

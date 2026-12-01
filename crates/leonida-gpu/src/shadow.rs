@@ -107,13 +107,77 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+/// Demand-paged virtual memory for the CPU side of a card-memory host copy
+/// when no GPU command ever touches the CPU side directly (`send::own()` on
+/// and `upcheck::on()` off): zero-initialized, 64 KiB-aligned, and free of
+/// pinned D3D12/Vulkan GTT handles.
+struct CpuBacking {
+    ptr: *mut u8,
+}
+
+impl CpuBacking {
+    fn new(size: u64) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let len = usize::try_from(size.max(1)).ok()?;
+        // SAFETY: reserving and committing fresh anonymous read-write memory.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        (!ptr.is_null()).then_some(Self { ptr: ptr.cast() })
+    }
+}
+
+impl Drop for CpuBacking {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: `self.ptr` was returned by `VirtualAlloc(..., MEM_RESERVE)`
+        // and is freed once here.
+        unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+// SAFETY: plain heap memory whose lifetime is tied to `Shadow`; synchronization
+// of reads and writes matches `Shadow::data`.
+unsafe impl Send for CpuBacking {}
+// SAFETY: as above.
+unsafe impl Sync for CpuBacking {}
+
+/// Backing for a card-memory copy's CPU side (`Card::staging`).
+enum CardStaging {
+    Gpu(ID3D12Resource),
+    /// Kept alive for its `Drop` (`VirtualFree`).
+    Cpu(#[allow(dead_code)] CpuBacking),
+}
+
+impl CardStaging {
+    fn resource(&self) -> Option<&ID3D12Resource> {
+        match self {
+            Self::Gpu(buffer) => Some(buffer),
+            Self::Cpu(_) => None,
+        }
+    }
+}
+
+fn card_staging(
+    host: &crate::host::Host,
+    size: u64,
+    label: impl FnOnce() -> String,
+) -> Option<(CardStaging, *mut u8)> {
+    if crate::host::card_cpu_staging() {
+        let backing = CpuBacking::new(size)?;
+        let data = backing.ptr;
+        return Some((CardStaging::Cpu(backing), data));
+    }
+    let (buffer, data) = host.shared_buffer(size)?;
+    crate::host::name(&buffer, label);
+    Some((CardStaging::Gpu(buffer), data))
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: CardStaging,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -3329,6 +3393,12 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// Byte offset of `address` from the start of `self.buffer`, without a
+    /// COM `GetGPUVirtualAddress` call.
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        self.place.as_ref().map_or(0, |p| p.1) + (address - self.start)
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -4674,12 +4744,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side as a D3D12 resource if
+    /// backed by one, the card side's bytes from before if made yet, and their
+    /// size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.resource(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4911,7 +4982,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: CardStaging::Gpu(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5068,7 +5139,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: super::CardStaging::Gpu(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -5500,12 +5571,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        let host = host()?;
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        // memory, and its CPU side uses demand-paged virtual memory when no
+        // GPU command reads it directly.
+        let (buffer, data, card) = match card_for(size) {
             Some(on_card) => {
+                let Some((staging, data)) =
+                    card_staging(host, size, || format!("title buffer {:#x}+{len:#x}", key.0))
+                else {
+                    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                    return None;
+                };
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5513,7 +5590,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -5521,9 +5598,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     me: std::sync::OnceLock::new(),
                     size,
                 };
-                (on_card, Some(card))
+                (on_card, data, Some(card))
             }
-            None => (buffer, None),
+            None => {
+                let (buffer, data) = host.shared_buffer(size)?;
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+                (buffer, data, None)
+            }
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5722,17 +5803,36 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let mut took_used = false;
+    let on_card = if room {
+        if USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+            took_used = true;
+            host.uav_buffer(len)
+        } else {
+            USED.fetch_sub(len, Ordering::Relaxed);
+            None
+        }
     } else {
         None
     };
     let buffer = match on_card {
         Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+        None => {
+            if took_used {
+                USED.fetch_sub(len, Ordering::Relaxed);
+                took_used = false;
+            }
+            host.shared_buffer(len)?.0
+        }
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    let Some((staging, data)) =
+        card_staging(host, len, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"))
+    else {
+        if took_used {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
+        return None;
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -5824,15 +5924,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let host = host()?;
     // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    // buffer there, and its CPU side uses demand-paged virtual memory when no
+    // GPU command reads it directly.
+    let (buffer, data, card) = match window_card_for(len) {
         Some(on_card) => {
+            let Some((staging, data)) =
+                card_staging(host, len, || format!("title memory {start:#x}+{len:#x}"))
+            else {
+                WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                return None;
+            };
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5840,9 +5946,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 me: std::sync::OnceLock::new(),
                 size: len,
             };
-            (on_card, Some(card))
+            (on_card, data, Some(card))
         }
-        None => (buffer, None),
+        None => {
+            let (buffer, data) = host.shared_buffer(len)?;
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+            (buffer, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6141,6 +6251,21 @@ mod window_tests {
             super::joined(vec![(30, 40), (10, 20), (20, 25), (15, 22), (40, 50), (60, 70)]),
             vec![(10, 25), (30, 50), (60, 70)]
         );
+    }
+
+    #[test]
+    fn cpu_backing_allocates_zeroed_aligned_pages() {
+        let len = 4 << 20;
+        let backing = super::CpuBacking::new(len as u64).expect("VirtualAlloc should succeed");
+        assert_eq!((backing.ptr as usize) % (64 << 10), 0);
+        // SAFETY: `backing` owns `len` committed zero-initialized read-write bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(backing.ptr, len) };
+        assert_eq!(bytes[0], 0);
+        assert_eq!(bytes[len - 1], 0);
+        bytes[0] = 0x5a;
+        bytes[len - 1] = 0xa5;
+        assert_eq!((bytes[0], bytes[len - 1]), (0x5a, 0xa5));
+        drop(backing);
     }
 }
 
