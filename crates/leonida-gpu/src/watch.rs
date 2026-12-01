@@ -1139,7 +1139,18 @@ struct Opened {
     at: std::time::Instant,
     others: Vec<usize>,
     hot: Option<std::time::Duration>,
+    /// `open_unlocked` overlapped a concurrent `VirtualProtect(PAGE_READONLY)`:
+    /// `settle` must ensure the block is writable under `GUARDS`.
+    reopen: bool,
+    /// Whether `open_unlocked` opened the block (or raced a concurrent
+    /// protect) and `settle` should clear `g.protected` and record `opened_at`.
+    done: bool,
 }
+
+/// Seqlock counter bumped to odd before every `VirtualProtect(PAGE_READONLY)`
+/// under `GUARDS` and back to even right after, so `open_unlocked` detects
+/// concurrent guard transitions without acquiring `GUARDS`.
+static PROTECT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Those whose notes are not settled yet ([`settle`]), and how many.
 static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
@@ -1157,10 +1168,11 @@ static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// the median (timeline tl.190; tl.130 and tl2's tl.185 the same). Here the
 /// fault changes the protection and the bits itself, and the guards' notes
 /// of the block are brought up to date by the next holder of the lock
-/// ([`settle`]); [`OPENING`] says why that misses nothing. A fault on a
-/// block another thread is opening waits for that one (100 microseconds at
-/// most), and one with every view of its page to open
-/// (`LEONIDA_OPEN_ONE_VIEW=0`) goes the locked way.
+/// ([`settle`]); [`OPENING`] and [`PROTECT_GEN`] ensure concurrent
+/// `VirtualProtect(PAGE_READONLY)` calls neither leave a faulted block
+/// read-only nor mark it clean. A fault on a block another thread is opening
+/// waits for that one (500 microseconds at most), and one with every view of
+/// its page to open (`LEONIDA_OPEN_ONE_VIEW=0`) goes the locked way.
 fn unlocked() -> bool {
     #[cfg(test)]
     if UNLOCKED_IN_TEST.get() {
@@ -1217,6 +1229,7 @@ fn open_unlocked(block: usize) -> bool {
     PUBLISHED.clear(block);
     put_count(block).store(0, Relaxed);
     let at = std::time::Instant::now();
+    let gen0 = PROTECT_GEN.load(SeqCst);
     let mut old = 0;
     // SAFETY: a block we made read-only.
     let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
@@ -1227,33 +1240,38 @@ fn open_unlocked(block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         done = false;
     }
+    let gen1 = PROTECT_GEN.load(SeqCst);
+    let raced = (gen0 & 1) != 0 || gen0 != gen1;
     #[cfg(feature = "diagnostics")]
     let told = others.len();
     // After the protection: who settles it may let the block be guarded again.
     {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.push(Opened { block, at, others, hot: hot() });
+        opened.push(Opened { block, at, others, hot: hot(), reopen: raced, done: done || raced });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
+    let ok = done && !raced;
     #[cfg(feature = "diagnostics")]
     {
         tally(8, at.elapsed().as_nanos() as u64);
-        if done {
+        if ok {
             let ns = began.elapsed().as_nanos() as u64;
             FAULTS[3].fetch_add(1, Relaxed);
             FAULTS[4].fetch_add(ns, Relaxed);
             crate::faultbook::note(crate::faultbook::What::Unlocked, block, told, ns);
         }
     }
-    done
+    ok
 }
 
 /// Brings into the guards' notes the blocks faults opened without their lock
 /// ([`open_unlocked`]): as [`open`] and [`unguard`] do for a block a write
-/// fault opened, but for the protection, which is changed already. Done by
-/// whoever takes the lock, before anything else ([`guards`]).
+/// fault opened, but for the protection, which is changed already unless it
+/// overlapped a concurrent `VirtualProtect(PAGE_READONLY)`. Done by whoever
+/// takes the lock, before anything else ([`guards`]).
 fn settle(g: &mut Guards) {
     use std::sync::atomic::Ordering::SeqCst;
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if TO_SETTLE.load(SeqCst) == 0 {
         return;
     }
@@ -1262,30 +1280,44 @@ fn settle(g: &mut Guards) {
         TO_SETTLE.store(0, SeqCst);
         std::mem::take(&mut *opened)
     };
-    for Opened { block, at, mut others, hot } in opened {
-        if g.aliased.contains(block) {
-            if others.is_empty() {
-                // Guarded with its other views after the fault looked: they
-                // were not clean then (one is made so only with every other
-                // view read-only and none being opened), and are not now.
-                others = crate::inplace::pages_of(block * BLOCK)
-                    .into_iter()
-                    .map(|page| page / BLOCK)
-                    .filter(|&other| other != block)
-                    .collect();
+    for Opened { block, at, mut others, hot, reopen, done } in opened {
+        if done {
+            if reopen && g.protected.contains(block) {
+                let mut old = 0;
+                // SAFETY: a block still marked protected after `open_unlocked`
+                // overlapped a concurrent `protect_here` / `protect_alias`.
+                unsafe {
+                    if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
+                        && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                    {
+                        VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                    }
+                }
             }
-            g.unalias(block);
+            if g.aliased.contains(block) {
+                if others.is_empty() {
+                    // Guarded with its other views after the fault looked: they
+                    // were not clean then (one is made so only with every other
+                    // view read-only and none being opened), and are not now.
+                    others = crate::inplace::pages_of(block * BLOCK)
+                        .into_iter()
+                        .map(|page| page / BLOCK)
+                        .filter(|&other| other != block)
+                        .collect();
+                }
+                g.unalias(block);
+            }
+            for &other in &others {
+                g.clean.remove(other);
+                PUBLISHED.clear(other);
+            }
+            if g.protected.remove(block) {
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+            g.opened_at(block, at, hot);
         }
-        for &other in &others {
-            g.clean.remove(other);
-            PUBLISHED.clear(other);
-        }
-        if g.protected.remove(block) {
-            g.clean.remove(block);
-            PUBLISHED.clear(block);
-            PROTECTED.clear(block);
-        }
-        g.opened_at(block, at, hot);
         // (Another fault may have told the same views: they are not clean
         // now, and its own block keeps them so, `protect_alias`.)
         for &other in &others {
@@ -2121,11 +2153,21 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `LEONIDA_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("LEONIDA_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
+    let mut held_guard = None;
+    let known = if !*ASK.get_or_init(|| std::env::var_os("LEONIDA_GUARD_ASK").is_some_and(|v| v == "1")) {
+        if PROTECTED.any(first, first + 1) {
+            true
+        } else {
             let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
-        });
+            let hit = g.protected.contains(first) || g.absent.contains(first);
+            if hit {
+                held_guard = Some(g);
+            }
+            hit
+        }
+    } else {
+        false
+    };
     if !known && !is_view(start, end) {
         return None;
     }
@@ -2134,7 +2176,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); when there are no unsure holes,
     // keep the lock instead of releasing and immediately re-acquiring it.
-    let mut g = guards_timed();
+    let mut g = held_guard.unwrap_or_else(guards_timed);
     if g.clean.range(first..last).count() == last - first
         && !BESIDE.any(first, last)
         && !unsettled(first, last)
@@ -2376,23 +2418,43 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        // Not for us to guard: as it was.
+        // SAFETY: as above.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(5, 1);
+            tally(8, started.elapsed().as_nanos() as u64);
+        }
+        PROTECTED.clear(block);
+        return false;
+    }
+    PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(feature = "diagnostics")]
     {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done {
+        if OPENING.any(block, block + 1) {
+            // An unlocked fault started opening `block` before or during our
+            // `VirtualProtect(PAGE_READONLY)`; restore write access so it is
+            // never left read-only without being tracked in `g.protected`.
+            let mut prev = 0;
+            // SAFETY: we just set `block` to `PAGE_READONLY`.
+            unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut prev) };
+            PROTECTED.clear(block);
+            return false;
+        }
         g.protected.insert(block);
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
         return true;
-    }
-    if done {
-        // Not for us to guard: as it was.
-        // SAFETY: as above.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
     }
     PROTECTED.clear(block);
     false
@@ -2555,6 +2617,36 @@ fn protect_real_run(g: &mut Guards, from: usize, to: usize, set: &impl Fn(usize,
     }
 }
 
+/// Restores write access and clears clean/protected state for any block in
+/// `[from, to)` that an unlocked fault started opening (`OPENING`) while
+/// `protect_here` was marking it read-only.
+fn reopen_raced(g: &mut Guards, from: usize, to: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    if !OPENING.any(from, to) {
+        return;
+    }
+    for block in from..to {
+        if !OPENING.any(block, block + 1) {
+            continue;
+        }
+        g.clean.remove(block);
+        PUBLISHED.clear(block);
+        if g.protected.remove(block) {
+            let mut old = 0;
+            // SAFETY: `protect_here` just marked this block read-only while an
+            // unlocked fault was opening it.
+            unsafe {
+                if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
+                    && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                {
+                    VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                }
+            }
+            PROTECTED.clear(block);
+        }
+    }
+}
+
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
@@ -2562,6 +2654,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -2578,6 +2671,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, (to - from) as u64);
@@ -2601,6 +2695,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     }
     for (r_from, r_to) in real_runs {
         protect_real_run(g, r_from, r_to, &set);
+        reopen_raced(g, r_from, r_to);
     }
 }
 
@@ -3462,7 +3557,7 @@ pub(crate) fn install() {
             // Another thread is opening it so: writable in a few
             // microseconds, with no lock waited for.
             let began = std::time::Instant::now();
-            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
+            while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 500 {
                 if writable(at) {
                     #[cfg(feature = "diagnostics")]
                     crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
@@ -5469,7 +5564,14 @@ mod tests {
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None });
+            opened.push(Opened {
+                block: block(two),
+                at: std::time::Instant::now(),
+                others: vec![block(one)],
+                hot: None,
+                reopen: false,
+                done: true,
+            });
             TO_SETTLE.store(opened.len(), SeqCst);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -6066,5 +6168,62 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    /// Concurrent unlocked write faults against bulk `protect_here` re-guarding
+    /// must neither leave a block read-only outside `g.protected` nor miss a write.
+    #[test]
+    fn unlocked_faults_do_not_race_protect_here() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+        const BLOCKS: usize = 16;
+        let len = BLOCKS * PAGE;
+        // SAFETY: anonymous pagefile section + mapped view owned by this test.
+        let at = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            assert!(view != 0);
+            view
+        };
+        let end = at + len;
+        super::title_memory_remapped(at, len);
+        assert!(writes(at, end, true).is_some());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stop = &stop;
+            for t in 0..4usize {
+                s.spawn(move || {
+                    super::UNLOCKED_IN_TEST.set(true);
+                    let mut v = 1u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        for b in 0..BLOCKS {
+                            let p = (at + b * PAGE + t * 16) as *mut u32;
+                            // SAFETY: in bounds of our mapped view, disjoint per thread.
+                            unsafe { p.write_volatile(v) };
+                        }
+                        v = v.wrapping_add(1);
+                    }
+                    super::UNLOCKED_IN_TEST.set(false);
+                });
+            }
+            for _ in 0..200 {
+                let _ = writes(at, end, true);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        // After writers stop, one final write to every block must succeed with
+        // unlocked faults active and be reported by the next asking.
+        super::UNLOCKED_IN_TEST.set(true);
+        let _ = writes(at, end, true);
+        for b in 0..BLOCKS {
+            let p = (at + b * PAGE) as *mut u32;
+            // SAFETY: in bounds of our mapped view.
+            unsafe { p.write_volatile(0xdead_beef) };
+        }
+        super::UNLOCKED_IN_TEST.set(false);
+        let (_, written) = writes(at, end, true).expect("view");
+        assert!(written.len() >= BLOCKS, "expected all {BLOCKS} blocks written, got {}", written.len());
+        super::title_memory_unmapping(at, len);
     }
 }

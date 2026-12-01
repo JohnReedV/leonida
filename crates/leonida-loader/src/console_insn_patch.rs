@@ -22,10 +22,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-/// `LEONIDA_MWAITX_PATCH=1`: wait hint sites are patched at their first exception.
+/// `LEONIDA_MWAITX_PATCH=0`: disable patching wait hint sites (on by default).
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_MWAITX_PATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MWAITX_PATCH").is_none_or(|v| v != "0"))
 }
 
 /// What a wait hint's three bytes become.

@@ -3763,18 +3763,20 @@ impl HostHeap {
     /// `None` (the slot is not made): not a view kept so.
     #[cfg(test)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        self.make_listed_inner(recording, words, index, None)
+        self.make_listed_inner(recording, words, index, None, None)
     }
 
-    /// [`make_listed`] appending any replaced resource to `retired`.
+    /// [`make_listed`] queueing descriptor copies into `copies` and appending
+    /// any replaced resource to `retired`.
     pub(crate) fn make_listed_with(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
+        copies: &mut CopyBatch,
         retired: &mut Vec<ID3D12Resource>,
     ) -> Option<Listed> {
-        self.make_listed_inner(recording, words, index, Some(retired))
+        self.make_listed_inner(recording, words, index, Some(copies), Some(retired))
     }
 
     fn make_listed_inner(
@@ -3782,6 +3784,7 @@ impl HostHeap {
         recording: u64,
         words: [u32; 3],
         index: u32,
+        mut copies: Option<&mut CopyBatch>,
         retired: Option<&mut Vec<ID3D12Resource>>,
     ) -> Option<Listed> {
         if self.sampler {
@@ -3798,34 +3801,38 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
+            let next_at = 2 * views.made.len() as u32;
+            let (start, step) = (views.start, views.step);
+            let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+            let made: &ListView = match views.made.entry(words) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let view = super::view_at(words[1], words[2])?;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if next_at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    let mut image_class = None;
+                    let kept = make_classified(
+                        &view, slot_at(next_at), Some(slot_at(next_at + 1)),
+                        (!self.image_classes.is_empty()).then_some(&mut image_class),
+                    )?;
+                    let stride_word = view_stride_word(&view);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    slot.insert(
+                        ListView { view, at: next_at, twin, stride_word, kept, image_class, listed },
+                    )
                 }
-                let twin = twinned(&view);
-                let mut image_class = None;
-                let kept = make_classified(
-                    &view, views.slot(at), Some(views.slot(at + 1)),
-                    (!self.image_classes.is_empty()).then_some(&mut image_class),
-                )?;
-                let stride_word = view_stride_word(&view);
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                views.made.insert(
-                    words, ListView { view, at, twin, stride_word, kept, image_class, listed },
-                );
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
+            };
+            self.copy_from_or_batch(index, slot_at(made.at), copies.as_deref_mut());
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.copy_from_or_batch(self.raw + index, slot_at(made.at + 1), copies);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3840,15 +3847,25 @@ impl HostHeap {
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// see, queuing into `copies` when batched.
+    fn copy_from_or_batch(
+        &self,
+        to: u32,
+        from: D3D12_CPU_DESCRIPTOR_HANDLE,
+        copies: Option<&mut CopyBatch>,
+    ) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        let dst = self.cpu(to);
+        if let Some(batch) = copies {
+            batch.push(dst, from);
+            return;
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { host.device.CopyDescriptorsSimple(1, dst, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -7679,9 +7696,66 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+/// Reusable batch of single-slot CBV/SRV/UAV descriptor copies so a fresh
+/// table emits one `CopyDescriptors` COM call instead of one
+/// `CopyDescriptorsSimple(1, ...)` per listed slot and raw twin.
+#[derive(Default)]
+pub(crate) struct CopyBatch {
+    dst: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+// SAFETY: `D3D12_CPU_DESCRIPTOR_HANDLE` is a plain pointer-sized descriptor
+// address; a batch is filled and flushed on one recording thread before use.
+unsafe impl Send for CopyBatch {}
+
+impl CopyBatch {
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.dst.push(dst);
+        self.src.push(src);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let n = self.dst.len();
+        if n == 0 {
+            return;
+        }
+        if let Some(host) = host() {
+            if n == 1 {
+                // SAFETY: handles are valid slots of our shader-visible heap
+                // and this thread's staging heap.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.dst[0],
+                        self.src[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                // SAFETY: `dst` and `src` have `n` valid descriptor handles;
+                // passing `None` for range sizes copies one descriptor per range.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        n as u32,
+                        self.dst.as_ptr(),
+                        None,
+                        n as u32,
+                        self.src.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+        self.dst.clear();
+        self.src.clear();
+    }
+}
+
 struct ListViews {
     recording: u64,
-    heap: ID3D12DescriptorHeap,
+    _heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -7704,13 +7778,8 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, _heap: heap, step, start, made: Default::default() })
         }
-    }
-
-    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
     }
 }
 

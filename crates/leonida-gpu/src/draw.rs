@@ -566,6 +566,8 @@ pub(crate) struct State {
     /// list, flushed to [`crate::host::retire_resources`] in batches so
     /// recording threads do not contend on `RETIRED` once per descriptor.
     retired: Vec<ID3D12Resource>,
+    /// Reusable descriptor-copy batch flushed once per fresh table.
+    copy_batch: crate::descriptor::host::CopyBatch,
 }
 
 impl Drop for State {
@@ -4856,7 +4858,8 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed_with(recording, words, index, &mut self.retired)
+                    && let Some(mut listed) =
+                        host.make_listed_with(recording, words, index, &mut self.copy_batch, &mut self.retired)
                 {
                     let kind = group
                         .entry(k)
@@ -4944,6 +4947,7 @@ impl State {
                     }
                 }
             }
+            self.copy_batch.flush();
             self.maybe_flush_retired();
             made.push((slot, first * 32));
         }

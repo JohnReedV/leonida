@@ -130,7 +130,7 @@
         "LEONIDA_BUDGET_PACK": "1",
         "LEONIDA_WC_NO_BACK": "1",
         "LEONIDA_WC_NO_BACK_MIN_KB": "1024",
-        "LEONIDA_SOFT_VIEWS": "copies",
+        "LEONIDA_SOFT_VIEWS": "1",
         "LEONIDA_TEXTURE_POOL": "1",
         "LEONIDA_RIPE_BLOCKS": "0",
         "LEONIDA_TEXTURE_NO_WAIT": "1",
