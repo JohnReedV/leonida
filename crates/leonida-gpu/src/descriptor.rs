@@ -875,15 +875,18 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 }
 
 /// Makes each dynamic slot `(heap, index, gpu, size)` in `slots` a constant
-/// buffer view of `buffer`, holding `SHADER_HEAPS` once for the batch and
-/// caching the last resolved host heap.
+/// buffer view of `buffer` (whose GPU base is `buffer_gpu`), holding
+/// `SHADER_HEAPS` once for the batch, caching the last resolved host heap,
+/// and retiring replaced slot resources in a single lock acquisition.
 #[cfg(windows)]
 pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    buffer_gpu: u64,
     slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut retired = Vec::new();
     for (heap, index, gpu, size) in slots {
         let host = match cached {
             Some((h, host)) if h == heap => host,
@@ -902,9 +905,11 @@ pub(crate) fn constant_slots(
             }
         };
         if let Some(host) = host {
-            host.constant_at(index, buffer, gpu, size);
+            host.constant_at_with(index, buffer, buffer_gpu, gpu, size, &mut retired);
         }
     }
+    drop(heaps);
+    crate::host::retire_resources(retired);
 }
 
 /// One private descriptor allocation that a recording's image class relies on.

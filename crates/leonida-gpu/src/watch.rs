@@ -396,6 +396,15 @@ fn ask_grouped(
     }
 }
 
+/// Lock-free mirror of [`Journal::kept`] so per-flush callers can skip range
+/// collection and journal locking while a submission's [`ask_once`] stands.
+static JOURNAL_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's single [`ask_once`] asking currently stands.
+pub(crate) fn kept() -> bool {
+    JOURNAL_KEPT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -403,12 +412,15 @@ fn ask_grouped(
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`, so skip sorting and filtering all ranges.
+    if kept() {
+        return;
+    }
     let pieces = prepare_ask_pieces(ranges, mapped_watch());
     if pieces.len() < 2 {
         return;
     }
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
     if journal().kept {
         return;
     }
@@ -563,6 +575,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if kept() {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -617,6 +632,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !asked.is_empty();
+    JOURNAL_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = asked;
 }
 
@@ -626,6 +642,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        JOURNAL_KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }

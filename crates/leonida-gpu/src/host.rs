@@ -229,7 +229,10 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// lay in a texture made in the same tenth of a second, in a new block).
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("LEONIDA_WAIT_RESIDENT") {
+        Some(v) => v != "0",
+        None => !crate::cores::under_wine(),
+    })
 }
 
 /// The flag memory is made with that [`resident`] waits for.
@@ -469,35 +472,38 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+fn retire_at(count: u64) -> Option<u64> {
+    // (Those the title made and the host has not begun get the next numbers.)
+    let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(count, Ordering::Relaxed);
+        return None;
+    }
+    RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+    Some(started)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    if let Some(started) = retire_at(1) {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Any(Box::new(object))));
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
+    if let Some(started) = retire_at(1) {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// [`retire_resource`] for a batch, taking `RETIRED` once.
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if !objects.is_empty() && let Some(started) = retire_at(objects.len() as u64) {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        retired.extend(objects.into_iter().map(|o| (started, Retired::Resource(o))));
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -8874,24 +8880,20 @@ impl Batch {
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        const PART: usize = 32;
+        let span_jobs = if many { spans.len().div_ceil(PART) } else { spans.len() };
+        crate::shadow::wide_each(due.len() + span_jobs, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            match i.checked_sub(due.len()) {
+                None => due[i].refresh(),
+                Some(j) => Self::update_part(&spans, many, PART, j),
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9004,6 +9006,25 @@ impl Batch {
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
+    fn update_part(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], many: bool, part: usize, i: usize) {
+        if many {
+            let mut skipped = 0u64;
+            for (shadow, from, to) in &spans[i * part..(i * part + part).min(spans.len())] {
+                if shadow.nothing_new(*from, *to - *from) {
+                    skipped += 1;
+                } else {
+                    Self::update(shadow, *from, *to);
+                }
+            }
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+        } else {
+            let (shadow, from, to) = &spans[i];
+            Self::update(shadow, *from, *to);
+        }
+    }
+
     fn flush_all(&mut self) {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
@@ -9020,7 +9041,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9042,14 +9063,10 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                const PART: usize = 32;
+                let many = refreshes.len() > FEW;
+                let jobs = if many { refreshes.len().div_ceil(PART) } else { refreshes.len() };
+                crate::shadow::wide_each(jobs, move |i| Self::update_part(&refreshes, many, PART, i));
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

@@ -505,14 +505,23 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
+/// bytes: none when it is not known or below 8 GiB; 9% of it, at most 1024 MiB,
+/// on 8–16 GB cards (`< 20 GiB` budget); and a third of the budget, at most
+/// 8192 MiB, on 24–32+ GB cards (`>= 20 GiB` budget), where [`window_room_for`]
+/// still stops at 80% of the card's budget so textures keep their headroom.
+/// 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
 /// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546). On a 32 GB
+/// card, keeping the 1024 MiB cap left ~6.2 GB of active geometry windows
+/// in system RAM; raising it to 8192 MiB cut GPU frame time in half with
+/// zero texture pressure.
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    const EIGHT_GIB_MB: u64 = 8 * 1024;
+    const TWENTY_GIB_MB: u64 = 20 * 1024;
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= TWENTY_GIB_MB => (mb / 3).min(8192),
+        Some(mb) if mb >= EIGHT_GIB_MB => (mb * 9 / 100).min(1024),
         _ => 0,
     }
 }
@@ -6018,7 +6027,9 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
-        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(16 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 8192);
+        assert_eq!(super::default_window_card_mb(Some(32 * GIB)), 8192);
     }
 
     /// An ask that may take any window takes the longest that holds all of

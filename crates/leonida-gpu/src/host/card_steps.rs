@@ -1037,6 +1037,7 @@ impl Host {
         if ops.len() < 256 {
             crate::descriptor::constant_slots(
                 &own.between,
+                gpu,
                 ops.iter().filter_map(|op| match op.to {
                     To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
                     _ => None,
@@ -1052,7 +1053,7 @@ impl Host {
             }
             crate::land::each_under(PARTS, &|part| {
                 if !buckets[part].is_empty() {
-                    crate::descriptor::constant_slots(&own.between, buckets[part].iter().copied());
+                    crate::descriptor::constant_slots(&own.between, gpu, buckets[part].iter().copied());
                 }
             });
         }

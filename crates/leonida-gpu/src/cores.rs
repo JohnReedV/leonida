@@ -49,7 +49,7 @@ fn fast_of(sets: &[(u32, u8, u8)]) -> (Vec<u32>, usize) {
 }
 
 /// Whether we run under Wine (its `ntdll.dll` exports `wine_get_version`).
-fn under_wine() -> bool {
+pub(crate) fn under_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
