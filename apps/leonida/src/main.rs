@@ -345,7 +345,24 @@ fn default_exe() -> Result<PathBuf> {
         .with_context(|| format!("reading {}", manifest.display()))?;
     let name = manifest_exe(&text)
         .with_context(|| format!("{} names no executable", manifest.display()))?;
-    Ok(dir.join(name))
+    title_exe(&dir, name)
+}
+
+/// `name` in the game folder `dir`, checked before it is read: a folder whose
+/// copy or unpacking stopped part way, or whose program an antivirus took,
+/// has the manifest but not the program, and Windows' own words for that
+/// ("os error 2") tell a player nothing.
+fn title_exe(dir: &Path, name: &str) -> Result<PathBuf> {
+    let exe = dir.join(name);
+    anyhow::ensure!(
+        exe.is_file(),
+        "the game folder {} is missing the game's program, {name}, so the copy of the game is \
+         incomplete. Copy or unpack the whole game folder again. If your antivirus removed \
+         the file, restore it from the antivirus's quarantine. To use another folder, run: \
+         leonida.exe config --game-dir \"<folder>\"",
+        dir.display()
+    );
+    Ok(exe)
 }
 
 /// Asks for the game folder until one with a MicrosoftGame.config is given,
@@ -486,7 +503,7 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use clap::{CommandFactory, Parser};
 
-    use super::{Cli, Command, manifest_exe, parse_size, version_text};
+    use super::{Cli, Command, manifest_exe, parse_size, title_exe, version_text};
 
     #[test]
     fn the_command_line_is_consistent() {
@@ -540,5 +557,19 @@ mod tests {
         assert_eq!(manifest_exe("<Executable
   OverrideName=\"x\"
   Name=\"a.exe\"/>"), Some("a.exe"));
+    }
+
+    #[test]
+    fn a_missing_program_says_the_copy_is_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let message = format!("{:#}", title_exe(temp.path(), "title.exe").unwrap_err());
+        assert!(message.contains("title.exe"), "{message}");
+        assert!(message.contains("incomplete"), "{message}");
+        assert!(message.contains("--game-dir"), "{message}");
+        std::fs::write(temp.path().join("title.exe"), b"").unwrap();
+        assert_eq!(
+            title_exe(temp.path(), "title.exe").unwrap(),
+            temp.path().join("title.exe")
+        );
     }
 }
