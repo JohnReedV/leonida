@@ -3414,11 +3414,16 @@ fn late_helper() {
 /// Starts the threads of [`late`], once: the one that settles flights when
 /// the card has run them and looks at what queues hold, and with [`relay`]
 /// the one that lands flights.
+static LATE_HELPER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(late_helper) {
-            tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+        match std::thread::Builder::new().name("leonida-late-wait".into()).spawn(late_helper) {
+            Ok(_) => LATE_HELPER_RUNNING.store(true, Ordering::Release),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+            }
         }
         tracing::info!(
             most = late_most(),
@@ -5385,8 +5390,13 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        // When the relay and `leonida-late-wait` are running, `relay_land`
+        // wakes `leonida-late-wait` to reset and recycle landed lists off the
+        // submitting thread's critical path.
+        if !relay() || !LATE_HELPER_RUNNING.load(Ordering::Acquire) {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -5739,10 +5749,11 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
+            // Every resource freed by `sweep()` retires behind in-flight
+            // submissions via `crate::host::retire`, so a full GPU drain is
+            // only needed when `upcheck` explicitly inspects idle state.
             if upcheck::on() {
+                self.settle(&mut submitted, WHY_SYNC);
                 upcheck::at_rest(self);
             }
             sweep();
@@ -5923,12 +5934,47 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists(*submitted) {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
+            let span_slot = {
+                let has_sync = card.as_ref().is_some_and(|c| c.sync.is_some());
+                let has_steps = own.is_some();
+                let has_check = card.as_ref().is_some_and(|c| c.check.is_some());
+                let has_stamp = stamp.is_some();
+                let cuts_count = parts.iter().filter(|&&n| firsts.get(n).is_some()).count();
+                let meta = spans::SpanMeta {
+                    has_sync,
+                    has_steps,
+                    has_check,
+                    lists: lists.len().min(u16::MAX as usize) as u16,
+                    cuts: cuts_count.min(u16::MAX as usize) as u16,
+                    exec_cpu_us: 0,
+                };
+                if let Some((slot, [t0, t1, t2, t3, t4])) = self.span_lists(*submitted, meta) {
+                    let st = usize::from(has_stamp);
+                    let p4 = lists.len() - st;
+                    let p3 = p4 - usize::from(has_check);
+                    let p2 = if has_steps {
+                        firsts.get(1).copied().unwrap_or(p3)
+                    } else {
+                        firsts.first().copied().unwrap_or(p3)
+                    };
+                    let p1 = st + usize::from(has_sync);
+                    let p0 = st;
+                    for (pos, cmd) in [(p4, t4), (p3, t3), (p2, t2), (p1, t1), (p0, t0)] {
+                        lists.insert(pos, Some(cmd));
+                        for first in &mut firsts {
+                            if *first >= pos {
+                                *first += 1;
+                            }
+                        }
+                    }
+                    Some(slot)
+                } else {
+                    None
+                }
+            };
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            #[cfg(feature = "diagnostics")]
+            let exec_began = std::time::Instant::now();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -5939,6 +5985,10 @@ impl Host {
                 drop(card_order);
                 self.queue.Signal(&self.fence, *submitted)
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some(slot) = span_slot {
+                self.span_note_exec(slot, exec_began.elapsed().as_micros().min(u32::MAX as u128) as u32);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));

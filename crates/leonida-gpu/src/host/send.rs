@@ -66,7 +66,7 @@ cbuffer Part : register(b0) { uint at; uint count; };
 ByteAddressBuffer pairs : register(t0);
 RWByteAddressBuffer card : register(u0);
 [RootSignature(RS)]
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) return;
     uint2 p = pairs.Load2(at + id.x * 8u);
@@ -110,17 +110,42 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    bar: bool,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
+/// What submissions that have run gave back: host-RAM (L0) / card buffers,
+/// and small BAR1 upload buffers kept in their own pool.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+static SPARE_BAR: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Up to this many bytes, hybrid mode uses BAR1 upload memory so small
+/// steady-state uploads copy locally inside VRAM without a PCIe read stall;
+/// larger bursts use cached host RAM (`host_ram_buffer`) to avoid slow CPU
+/// BAR1 writes.
+const BAR_MOST: u64 = 4 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Always use BAR1 upload memory (`LEONIDA_SEND_HOST_RAM=0`).
+    Bar,
+    /// Always use cached L0 host RAM (`LEONIDA_SEND_HOST_RAM=1`).
+    HostRam,
+    /// Small sends (`<= BAR_MOST`) in BAR1 upload memory, large bursts in L0
+    /// host RAM (default).
+    Hybrid,
+}
+
+/// At most this much is kept in `SPARE` (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
     if on_card() { 256 << 20 } else { 768 << 20 }
+}
+
+/// At most this much is kept in `SPARE_BAR`.
+fn kept_bar() -> u64 {
+    if mode() == Mode::Bar { 256 << 20 } else { 128 << 20 }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -135,18 +160,17 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-/// Whether the memory lies in cached host RAM (`D3D12_HEAP_TYPE_CUSTOM`,
-/// `WRITE_BACK`, `MEMORY_POOL_L0`) instead of `D3D12_HEAP_TYPE_UPLOAD`
-/// (`LEONIDA_SEND_HOST_RAM=0` uses `upload_buffer`, as before).
-///
-/// On ReBAR hosts under vkd3d-proton, `D3D12_HEAP_TYPE_UPLOAD` maps to
-/// `DEVICE_LOCAL | HOST_COHERENT` BAR1 VRAM. Writing 22 MB + 300k–400k scatter
-/// pairs per frame over PCIe BAR1 stalled `leonida-submit` for 12–44 ms/frame
-/// and consumed VRAM budget; writing cached L0 host RAM takes < 1 ms on the CPU
-/// while GPU `CopyBufferRegion` pulls the bytes via hardware burst DMA.
-fn host_ram() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_HOST_RAM").is_none_or(|v| v != "0"))
+/// How staging memory for `send::Memory` is placed (`LEONIDA_SEND_HOST_RAM`):
+/// unset / `hybrid` uses BAR1 `upload_buffer` for small sends (`<= 4 MiB`) and
+/// cached L0 `host_ram_buffer` for large bursts; `0` forces BAR1 always; `1`
+/// forces L0 host RAM always.
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var_os("LEONIDA_SEND_HOST_RAM").as_deref() {
+        Some(v) if v == "0" => Mode::Bar,
+        Some(v) if v == "1" => Mode::HostRam,
+        _ => Mode::Hybrid,
+    })
 }
 
 fn host_ram_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -200,8 +224,15 @@ fn host_ram_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> 
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    let want_bar = !on_card()
+        && match mode() {
+            Mode::Bar => true,
+            Mode::HostRam => false,
+            Mode::Hybrid => size <= BAR_MOST,
+        };
+    let pool = if want_bar { &SPARE_BAR } else { &SPARE };
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
@@ -209,32 +240,44 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() {
-        host.mapped_card_buffer(size, false)
-    } else if host_ram() {
-        host_ram_buffer(host, size)
+    let min_size = if want_bar { 512 << 10 } else { 8 << 20 };
+    let size = size.max(min_size).next_power_of_two();
+    let (buffer, data, bar) = if on_card() {
+        let (b, d) = host.mapped_card_buffer(size, false).or_else(|| host.upload_buffer(size))?;
+        (b, d, false)
+    } else if want_bar {
+        if let Some((b, d)) = host.upload_buffer(size) {
+            (b, d, true)
+        } else {
+            let (b, d) = host_ram_buffer(host, size)?;
+            (b, d, false)
+        }
+    } else if let Some((b, d)) = host_ram_buffer(host, size) {
+        (b, d, false)
     } else {
-        None
-    };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+        let (b, d) = host.upload_buffer(size)?;
+        (b, d, true)
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        bar,
     })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let (pool, cap) = if memory.bar {
+        (&SPARE_BAR, kept_bar())
+    } else {
+        (&SPARE, kept())
+    };
+    let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+    while spare.iter().map(|m| m.size).sum::<u64>() > cap {
         spare.remove(0);
     }
 }
@@ -400,14 +443,14 @@ impl Own {
                 list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                    const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;
                     while done < words {
                         let n = (words - done).min(MOST);
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
+                        list.Dispatch(n.div_ceil(256), 1, 1);
                         done += n;
                     }
                 }

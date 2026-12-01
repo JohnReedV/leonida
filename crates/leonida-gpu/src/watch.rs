@@ -1237,8 +1237,8 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether a write fault opens a guarded block without the guards' lock
-/// (`LEONIDA_FAULT_UNLOCKED=1`; off unless asked for, or flipped while the
-/// title runs by `LEONIDA_AB`).
+/// (`LEONIDA_FAULT_UNLOCKED=0` turns it off; on by default in non-test builds,
+/// or flipped while the title runs by `LEONIDA_AB`).
 ///
 /// Under the lock the title's threads waited for it more than they did
 /// anything else in a fault: of 281 ms in the handler in 14 frames of play
@@ -1255,10 +1255,14 @@ static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 /// its page to open (`LEONIDA_OPEN_ONE_VIEW=0`) goes the locked way.
 fn unlocked() -> bool {
     #[cfg(test)]
-    if UNLOCKED_IN_TEST.get() {
-        return true;
+    {
+        if UNLOCKED_IN_TEST.get() {
+            return true;
+        }
+        return crate::asked_for!("LEONIDA_FAULT_UNLOCKED");
     }
-    crate::asked_for!("LEONIDA_FAULT_UNLOCKED")
+    #[cfg(not(test))]
+    crate::toggled!("LEONIDA_FAULT_UNLOCKED")
 }
 
 #[cfg(test)]
@@ -2436,6 +2440,8 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
     let mut all = true;
+    let mut to_protect: Vec<usize> = Vec::new();
+    let mut pending: Vec<(usize, usize)> = Vec::new();
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -2444,16 +2450,148 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.alias(block);
-        let mut covered = true;
+        let mut failed = false;
         for other in others {
-            covered &= protect_alias(g, other / BLOCK);
+            let alias = other / BLOCK;
+            g.alias(alias);
+            // (After its `ALIASED` bit: a fault that did not see that one is
+            // seen here.) Being opened: writable, whatever the notes say.
+            if OPENING.any(alias, alias + 1) {
+                failed = true;
+                continue;
+            }
+            if g.protected.contains(alias) {
+                continue;
+            }
+            if g.left_alone(alias) {
+                failed = true;
+                continue;
+            }
+            if soft_block(alias) {
+                PROTECTED.set(alias);
+                g.protected.insert(alias);
+                SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            if g.rests(alias, rest()) {
+                failed = true;
+                continue;
+            }
+            to_protect.push(alias);
+            pending.push((block, alias));
         }
-        if !covered {
+        if failed {
             all = false;
             g.clean.remove(block);
         }
     }
+    if !to_protect.is_empty() {
+        for (run_from, run_to) in block_runs(&to_protect) {
+            if run_to - run_from == 1 {
+                protect_alias(g, run_from);
+            } else {
+                protect_alias_run(g, run_from, run_to);
+            }
+        }
+        for (block, alias) in pending {
+            if !g.protected.contains(alias) {
+                all = false;
+                g.clean.remove(block);
+            }
+        }
+    }
     all
+}
+
+/// Bulk version of [`protect_alias`] for contiguous alias blocks `[from, to)`:
+/// issues one `VirtualProtect(PAGE_READONLY)` per contiguous OS region instead
+/// of one syscall per 64 KiB block, never marking alias blocks clean.
+fn protect_alias_run(g: &mut Guards, from: usize, to: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+        VirtualQuery,
+    };
+    let set = |r_from: usize, r_to: usize| -> bool {
+        let mut old = 0;
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: title view memory; only its protection changes.
+        let mut done = unsafe {
+            VirtualProtect(
+                (r_from * BLOCK) as *const _,
+                (r_to - r_from) * BLOCK,
+                PAGE_READONLY,
+                &mut old,
+            ) != 0
+        };
+        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            // Not for us to guard: as it was.
+            // SAFETY: as above.
+            unsafe { VirtualProtect((r_from * BLOCK) as *const _, (r_to - r_from) * BLOCK, old, &mut old) };
+            done = false;
+        }
+        PROTECT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(5, (r_to - r_from) as u64);
+            tally(8, started.elapsed().as_nanos() as u64);
+        }
+        done
+    };
+    let finish = |g: &mut Guards, r_from: usize, r_to: usize| {
+        g.protected.insert_all(r_from..r_to);
+        #[cfg(feature = "diagnostics")]
+        for block in r_from..r_to {
+            crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        }
+        reopen_raced(g, r_from, r_to);
+    };
+    (from..to).for_each(|block| PROTECTED.set(block));
+    if set(from, to) {
+        finish(g, from, to);
+        return;
+    }
+    let mut cursor = from;
+    while cursor < to {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe {
+            VirtualQuery((cursor * BLOCK) as *const _, &mut info, size_of_val(&info))
+        };
+        #[cfg(feature = "diagnostics")]
+        tally(9, 1);
+        if n == 0 {
+            PROTECTED.clear(cursor);
+            cursor += 1;
+            continue;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK;
+        let span_end = region_end.min(to);
+        if info.State == MEM_COMMIT && span_end > cursor {
+            if !matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
+                (cursor..span_end).for_each(|block| PROTECTED.clear(block));
+                cursor = span_end;
+                continue;
+            }
+            if set(cursor, span_end) {
+                finish(g, cursor, span_end);
+            } else {
+                (cursor..span_end).for_each(|block| PROTECTED.clear(block));
+                for block in cursor..span_end {
+                    protect_alias(g, block);
+                }
+            }
+            cursor = span_end;
+            continue;
+        }
+        PROTECTED.clear(cursor);
+        if info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
+            protect_alias(g, cursor);
+        }
+        cursor += 1;
+    }
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take

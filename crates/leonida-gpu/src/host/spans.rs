@@ -13,26 +13,54 @@ use windows::core::Interface;
 
 use super::Host;
 
-/// Query/list pairs kept in the ring; reuse is guarded by their actual fence.
+/// Query/list groups kept in the ring; reuse is guarded by their actual fence.
 const SPANS: usize = 512;
+/// Five timestamps per submission:
+/// `0` before sync, `1` after sync, `2` after card_steps, `3` after title lists, `4` after check.
+const MARKS: usize = 5;
+
+/// Metadata recorded when a submission reserves a timestamp slot.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct SpanMeta {
+    pub(super) has_sync: bool,
+    pub(super) has_steps: bool,
+    pub(super) has_check: bool,
+    pub(super) lists: u16,
+    pub(super) cuts: u16,
+    pub(super) exec_cpu_us: u32,
+}
 
 /// The stamps of one queue's submissions.
 pub(super) struct Spans {
     _allocator: ID3D12CommandAllocator,
     _heap: ID3D12QueryHeap,
     _back: ID3D12Resource,
-    /// The mapped results, two a submission.
+    /// The mapped results, `MARKS` u64 timestamps per submission.
     data: usize,
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
     next: usize,
-    /// Last submission fence using each query/list/readback pair; 0 is unused.
+    /// Last submission fence using each query/list/readback slot; 0 is unused.
     last_fence: [u64; SPANS],
+    meta: [SpanMeta; SPANS],
     sums: Sums,
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
 unsafe impl Send for Spans {}
+
+/// Breakdown of the longest single submission seen since the last log line.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Longest {
+    total: u64,
+    sync: u64,
+    steps: u64,
+    title: u64,
+    check: u64,
+    lists: u16,
+    cuts: u16,
+    exec_cpu_us: u32,
+}
 
 /// What the stamps read so far add up to.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -41,8 +69,14 @@ struct Sums {
     count: u64,
     busy: u64,
     between: u64,
+    /// Per-phase GPU ticks inside submissions.
+    sync: u64,
+    steps: u64,
+    title: u64,
+    check: u64,
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
+    longest_detail: Longest,
     last: u64,
     /// Sampling attempts skipped instead of waiting for a slot or lost device.
     skipped: u64,
@@ -85,6 +119,35 @@ impl Sums {
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
     }
+    fn add_phases(&mut self, stamps: [u64; MARKS], meta: SpanMeta) {
+        let [t0, t1, t2, t3, t4] = stamps;
+        if t0 == 0 || t4 < t0 {
+            return;
+        }
+        let prev_longest = self.longest;
+        self.add(t0, t4);
+        let sync = if meta.has_sync { t1.saturating_sub(t0) } else { 0 };
+        let steps = if meta.has_steps { t2.saturating_sub(t1) } else { 0 };
+        let title = t3.saturating_sub(t2);
+        let check = if meta.has_check { t4.saturating_sub(t3) } else { 0 };
+        self.sync += sync;
+        self.steps += steps;
+        self.title += title;
+        self.check += check;
+        let total = t4.saturating_sub(t0);
+        if self.longest > prev_longest || (self.longest == total && self.longest_detail.total == 0) {
+            self.longest_detail = Longest {
+                total,
+                sync,
+                steps,
+                title,
+                check,
+                lists: meta.lists,
+                cuts: meta.cuts,
+                exec_cpu_us: meta.exec_cpu_us,
+            };
+        }
+    }
 }
 
 fn on() -> bool {
@@ -95,11 +158,10 @@ fn on() -> bool {
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
 impl Host {
-    /// The lists that go in front of and behind a submission about to be
-    /// sent to the drawing queue, if stamps are asked for. The caller holds
-    /// the submission lock and has reserved `target` on this host's fence;
-    /// its signal follows the returned lists in the existing submission.
-    pub(super) fn span_lists(&self, target: u64) -> Option<[ID3D12CommandList; 2]> {
+    /// The five timestamp lists placed around a submission's phases (`sync`,
+    /// `card_steps`, `title`, `check`), if stamps are asked for, along with the
+    /// reserved slot index so CPU `ExecuteCommandLists` duration can be noted.
+    pub(super) fn span_lists(&self, target: u64, meta: SpanMeta) -> Option<(usize, [ID3D12CommandList; MARKS])> {
         if !on() {
             return None;
         }
@@ -119,19 +181,29 @@ impl Host {
             return None;
         };
         if read == SlotRead::Completed {
-            // SAFETY: both results are inside the mapping, and the recorded
+            // SAFETY: all five results are inside the mapping, and the recorded
             // submission fence proves their resolves and earlier list use
             // completed. No new use can be enqueued until this call returns
-            // under the submission lock. An unused slot is never read, and
-            // the CPU never writes the readback buffer.
-            let (start, end) = unsafe {
-                let at = (spans.data as *const u64).add(2 * i);
-                (at.read_volatile(), at.add(1).read_volatile())
+            // under the submission lock.
+            let stamps = unsafe {
+                let at = (spans.data as *const u64).add(MARKS * i);
+                std::array::from_fn(|k| at.add(k).read_volatile())
             };
-            spans.sums.add(start, end);
+            spans.sums.add_phases(stamps, spans.meta[i]);
         }
+        spans.meta[i] = meta;
         spans.next = (i + 1) % SPANS;
-        Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
+        let base = MARKS * i;
+        Some((i, std::array::from_fn(|k| spans.lists[base + k].clone())))
+    }
+
+    pub(super) fn span_note_exec(&self, slot: usize, exec_cpu_us: u32) {
+        if let Ok(mut made) = SPANS_MADE.lock()
+            && let Some(Some(spans)) = made.as_mut()
+            && slot < SPANS
+        {
+            spans.meta[slot].exec_cpu_us = exec_cpu_us;
+        }
     }
 
     fn make_spans(&self) -> windows::core::Result<Spans> {
@@ -143,18 +215,18 @@ impl Host {
             device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * SPANS as u32,
+                    Count: (MARKS * SPANS) as u32,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let back = self.read_back_buffer(16 * SPANS as u64).ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer((8 * MARKS * SPANS) as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let mut lists = Vec::with_capacity(2 * SPANS);
-            for i in 0..2 * SPANS as u32 {
+            let mut lists = Vec::with_capacity(MARKS * SPANS);
+            for i in 0..(MARKS * SPANS) as u32 {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
@@ -171,6 +243,7 @@ impl Host {
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 last_fence: [0; SPANS],
+                meta: [SpanMeta::default(); SPANS],
                 sums: Sums::default(),
             })
         }
@@ -237,13 +310,29 @@ pub(super) fn line(frames: f64) {
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let one = |ticks: u64| ticks as f64 / spans.ticks_per_ms;
+    let ld = s.longest_detail;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working inside their brackets {:.1} ms, \
-         between brackets {:.1} ms (includes unmeasured helpers and idle), the longest {:.1} ms, {:.1} samples skipped",
+        "the card's own stamps per frame: {:.1} submissions, working inside their brackets {:.1} ms \
+         (sync {:.1}, steps {:.1}, title {:.1}, check {:.1}), \
+         between brackets {:.1} ms (includes unmeasured helpers and idle), \
+         the longest {:.1} ms (sync {:.1}, steps {:.1}, title {:.1}, check {:.1}; lists {}, cuts {}, exec_cpu {:.1} ms), \
+         {:.1} samples skipped",
         s.count as f64 / frames,
         ms(s.busy),
+        ms(s.sync),
+        ms(s.steps),
+        ms(s.title),
+        ms(s.check),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms,
+        one(s.longest),
+        one(ld.sync),
+        one(ld.steps),
+        one(ld.title),
+        one(ld.check),
+        ld.lists,
+        ld.cuts,
+        ld.exec_cpu_us as f64 / 1000.0,
         s.skipped as f64 / frames
     );
 }

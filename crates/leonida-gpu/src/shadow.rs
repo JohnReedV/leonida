@@ -608,7 +608,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     const EIGHT_GIB_MB: u64 = 8 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= TWENTY_GIB_MB => (mb / 3).min(8192),
+        Some(mb) if mb >= TWENTY_GIB_MB => (mb / 2).min(12288),
         Some(mb) if mb >= EIGHT_GIB_MB => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -663,8 +663,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    let hundredths = if card_room_kept_on() { 95 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
         return None;
     }
@@ -699,8 +700,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let hundredths = if card_room_kept_on() { 95 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
         return None;
     }
@@ -2542,8 +2544,9 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    let hundredths = if card_room_kept_on() { 95 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
         return None;
     }
@@ -2594,7 +2597,7 @@ fn send_changed() -> bool {
         if crate::copystat::mode() != 0 {
             return false;
         }
-        std::env::var_os("LEONIDA_SEND_CHANGED").is_some_and(|v| v != "0")
+        std::env::var_os("LEONIDA_SEND_CHANGED").is_none_or(|v| v != "0")
     })
 }
 
@@ -4660,6 +4663,16 @@ impl Shadow {
         to - from
     }
 
+    /// Whether shader writes to this copy are left on the card without copy-back
+    /// (`LEONIDA_WC_NO_BACK`), in which case `send_changed` must not elide a
+    /// dirty page whose bytes happen to match the stale CPU side.
+    fn wc_left_on_card(&self) -> bool {
+        self.wc.load(Ordering::Relaxed) == 2
+            && self.written.load(Ordering::Relaxed)
+            && wc_no_back()
+            && self.len >= wc_no_back_min()
+    }
+
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
@@ -4667,7 +4680,9 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let changes_only = self.changes_only.load(Ordering::Relaxed);
+        let use_changed = changes_only || (send_changed() && !self.wc_left_on_card());
+        let Some(card) = self.card.as_ref().filter(|_| use_changed) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -4689,21 +4704,47 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
-                for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
-                    self.changed(at - start + a, at - start + a + len);
+                let mut runs = if whole {
+                    vec![(0, n)]
+                } else {
+                    word_runs(at, title, held)
+                };
+                // On dense pages (many scattered changed dwords in one 4 KiB
+                // page with no undeclared shader writes), merge tiny <= 64-byte
+                // unchanged gaps so they upload as a few contiguous copy runs
+                // instead of hundreds of 8-byte scatter pairs.
+                if !whole && !changes_only && runs.len() >= 16 {
+                    const COALESCE_GAP: usize = 64;
+                    let mut write = 0usize;
+                    for read in 0..runs.len() {
+                        let (a, len) = runs[read];
+                        if write > 0 && a <= runs[write - 1].0 + runs[write - 1].1 + COALESCE_GAP {
+                            let prev = &mut runs[write - 1];
+                            prev.1 = (a + len) - prev.0;
+                        } else {
+                            runs[write] = (a, len);
+                            write += 1;
+                        }
+                    }
+                    runs.truncate(write);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                if !runs.is_empty() {
+                    for &(a, len) in &runs {
+                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        self.changed(at - start + a, at - start + a + len);
+                    }
+                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
                 if runs.is_empty() {
                     SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                } else {
+                    SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
         });
@@ -6111,11 +6152,42 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    let host = host()?;
+    let size = len.next_multiple_of(1 << 16);
+    let (buffer, data, card) = match card_for(size) {
+        Some(on_card) => {
+            let Some((staging, data)) =
+                card_staging(host, size, || format!("title view {address:#x}+{len:#x}"))
+            else {
+                CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                return None;
+            };
+            crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
+            let card = Card {
+                staging,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size,
+            };
+            (on_card, data, Some(card))
+        }
+        None => {
+            let (buffer, data) = host.shared_buffer(len.next_multiple_of(256))?;
+            crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+            (buffer, data, None)
+        }
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        carded(&shadow);
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -6225,8 +6297,8 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
         assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
         assert_eq!(super::default_window_card_mb(Some(16 * GIB)), 1024);
-        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 8192);
-        assert_eq!(super::default_window_card_mb(Some(32 * GIB)), 8192);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 12288);
+        assert_eq!(super::default_window_card_mb(Some(32 * GIB)), 12288);
     }
 
     /// An ask that may take any window takes the longest that holds all of

@@ -250,7 +250,7 @@ fn landings_title_writes_and_light_refreshes_at_once() {
     };
     // What was last written so, by offset.
     let mut undeclared = std::collections::HashMap::new();
-    let exact = std::env::var_os("LEONIDA_SEND_CHANGED").is_some_and(|v| v != "0");
+    let exact = std::env::var_os("LEONIDA_SEND_CHANGED").is_none_or(|v| v != "0");
     let stop = AtomicBool::new(false);
     // Also when an assertion fails on one of the threads.
     struct Stop<'a>(&'a AtomicBool);
@@ -535,7 +535,7 @@ fn only_what_differs_goes_up() {
     }
     copy.update(region, 4 * PAGE);
     let written = copy.take_dirty();
-    if std::env::var_os("LEONIDA_SEND_CHANGED").is_some_and(|v| v != "0") {
+    if std::env::var_os("LEONIDA_SEND_CHANGED").is_none_or(|v| v != "0") {
         assert_eq!(again, []);
         assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
     } else {
