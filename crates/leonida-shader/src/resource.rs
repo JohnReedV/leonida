@@ -31,6 +31,9 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    /// Left shift (`0..32`) applied to `dynamic` before adding `offset`
+    /// (for fused `s_lshl{1..4}_add_u32` / `v_lshl_add_u32` addresses).
+    pub dynamic_shift: u8,
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -393,6 +396,7 @@ struct Sum {
     base: Option<Value>,
     offset: u32,
     dynamic: Option<Value>,
+    dynamic_shift: u8,
 }
 
 struct Tracer<'a> {
@@ -624,10 +628,11 @@ impl<'a> Tracer<'a> {
             return None;
         }
         let dynamic = address.dynamic?;
-        let (input, shift) = match self.sop2(dynamic, &["s_lshl_b32"]) {
+        let (input, base_shift) = match self.sop2(dynamic, &["s_lshl_b32"]) {
             Some((_, [Term::Value(input), Term::Const(shift)])) => (input, (shift & 31) as u8),
             _ => (dynamic, 0),
         };
+        let shift = base_shift.checked_add(address.dynamic_shift).filter(|&s| s < 32)?;
         let (param, constant_dword) = self.param_of(self.inputs[input.0 as usize]?)?;
         let constant = self.layout.get(param)?;
         if constant.root != RootType::Constants {
@@ -649,6 +654,7 @@ impl<'a> Tracer<'a> {
                     base: None,
                     offset: c,
                     dynamic: None,
+                    dynamic_shift: 0,
                 };
             }
             Term::Value(v) => v,
@@ -657,14 +663,26 @@ impl<'a> Tracer<'a> {
             base: None,
             offset: 0,
             dynamic: Some(v),
+            dynamic_shift: 0,
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
-                    base: Some(v),
-                    offset: 0,
-                    dynamic: None,
-                },
+                Some((p, 0))
+                    if matches!(
+                        self.layout[p].root,
+                        RootType::Descriptor
+                            | RootType::Table
+                            | RootType::ResourceHeap
+                            | RootType::SamplerHeap
+                    ) =>
+                {
+                    Sum {
+                        base: Some(v),
+                        offset: 0,
+                        dynamic: None,
+                        dynamic_shift: 0,
+                    }
+                }
                 _ => dynamic,
             };
         }
@@ -673,6 +691,7 @@ impl<'a> Tracer<'a> {
                 base: Some(v),
                 offset: 0,
                 dynamic: None,
+                dynamic_shift: 0,
             };
         }
         // Paths that each add an index to a table in the code and meet before one
@@ -685,6 +704,7 @@ impl<'a> Tracer<'a> {
                 base: Some(pc),
                 offset: 0,
                 dynamic: Some(v),
+                dynamic_shift: 0,
             };
         }
         // An address computed in VGPRs and taken from the first lane (a
@@ -703,6 +723,34 @@ impl<'a> Tracer<'a> {
                 dynamic
             };
         }
+        // Fused shift-and-add (`(a << shift) + b`): decompose so addresses built
+        // with `s_lshl{1..4}_add_u32` or `v_lshl_add_u32` stay tied to their root
+        // parameter instead of falling back to `MEMORY`.
+        if let Some((a, shift, b)) = self.slshl_add(v).or_else(|| self.vlshl_add(v)) {
+            let (x, y) = (self.sum(a), self.sum(b));
+            if x.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
+                return dynamic;
+            }
+            let shifted_dyn = match x.dynamic {
+                Some(d) => match x.dynamic_shift.checked_add(shift) {
+                    Some(sh) if sh < 32 => Some((d, sh)),
+                    _ => return dynamic,
+                },
+                None => None,
+            };
+            let (dyn_val, dyn_shift) = match (shifted_dyn, y.dynamic) {
+                (Some((d, sh)), None) => (Some(d), sh),
+                (None, Some(d)) => (Some(d), y.dynamic_shift),
+                (None, None) => (None, 0),
+                _ => return dynamic,
+            };
+            return Sum {
+                base: y.base,
+                offset: y.offset.wrapping_add(x.offset.wrapping_shl(u32::from(shift))),
+                dynamic: dyn_val,
+                dynamic_shift: dyn_shift,
+            };
+        }
         let Some([a, b]) = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
             .map(|(_, t)| t)
@@ -714,10 +762,16 @@ impl<'a> Tracer<'a> {
         if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
             return dynamic;
         }
+        let (dyn_val, dyn_shift) = match (x.dynamic, y.dynamic) {
+            (Some(d), None) => (Some(d), x.dynamic_shift),
+            (None, Some(d)) => (Some(d), y.dynamic_shift),
+            _ => (None, 0),
+        };
         Sum {
             base: x.base.or(y.base),
             offset: x.offset.wrapping_add(y.offset),
-            dynamic: x.dynamic.or(y.dynamic),
+            dynamic: dyn_val,
+            dynamic_shift: dyn_shift,
         }
     }
 
@@ -779,6 +833,12 @@ impl<'a> Tracer<'a> {
         }
         if depth == 0 || self.phis[v.0 as usize].is_some() {
             return None;
+        }
+        if let Some((_, _, b)) = self.slshl_add(v).or_else(|| self.vlshl_add(v)) {
+            return match b {
+                Term::Value(x) => self.code_base(x, depth - 1),
+                Term::Const(_) => None,
+            };
         }
         let terms = self
             .sop2(v, &["s_add_u32", "s_add_i32"])
@@ -854,6 +914,49 @@ impl<'a> Tracer<'a> {
         ])
     }
 
+    /// The operands `(a, shift, b)` of `s_lshl{1..4}_add_u32` (`(a << shift) + b`).
+    fn slshl_add(&self, v: Value) -> Option<(Term, u8, Term)> {
+        let (inst, [a, b]) = self.sop2(
+            v,
+            &[
+                "s_lshl1_add_u32",
+                "s_lshl2_add_u32",
+                "s_lshl3_add_u32",
+                "s_lshl4_add_u32",
+            ],
+        )?;
+        let shift = inst.name().as_bytes()[6] - b'0';
+        Some((a, shift, b))
+    }
+
+    /// The operands `(a, shift, b)` of `v_lshl_add_u32` with a constant shift.
+    fn vlshl_add(&self, v: Value) -> Option<(Term, u8, Term)> {
+        let inst = self.def(v)?;
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "v_lshl_add_u32"
+            || f.abs != 0
+            || f.neg != 0
+            || f.sdwa.is_some()
+            || f.dpp.is_some()
+        {
+            return None;
+        }
+        let Operand::Vector { reg, .. } = f.dst? else {
+            return None;
+        };
+        if inst.write(Reg::V(reg)) != Some(v) {
+            return None;
+        }
+        let a = self.vterm(inst, f.src.first()?)?;
+        let Term::Const(shift) = self.vterm(inst, f.src.get(1)?)? else {
+            return None;
+        };
+        let b = self.vterm(inst, f.src.get(2)?)?;
+        Some((a, (shift & 31) as u8, b))
+    }
+
     /// The origin of a VALU operand.
     fn vterm(&self, inst: &Inst, op: &Operand) -> Option<Term> {
         match *op {
@@ -887,6 +990,7 @@ impl<'a> Tracer<'a> {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                dynamic_shift: 0,
             })
         } else {
             Err(why)
@@ -932,6 +1036,7 @@ impl<'a> Tracer<'a> {
                         base: None,
                         offset: off,
                         dynamic: None,
+                        dynamic_shift: 0,
                     },
                 )
             }
@@ -965,10 +1070,16 @@ impl<'a> Tracer<'a> {
             // already: each path's `s_getpc_b64` counts as its own offset.
             let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
             let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
+            let (dynamic, dynamic_shift) = match (s.dynamic, extra.dynamic) {
+                (Some(d), None) => (Some(d), s.dynamic_shift),
+                (None, Some(d)) => (Some(d), extra.dynamic_shift),
+                _ => (None, 0),
+            };
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
-                dynamic: s.dynamic.or(extra.dynamic),
+                dynamic,
+                dynamic_shift,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -986,7 +1097,11 @@ impl<'a> Tracer<'a> {
         };
         // shortcut: with a computed term, a high half that adds anything to the
         // base's is taken as the carry of that term (offsets below 4 GB).
-        let dynamic = s.dynamic.or(extra.dynamic);
+        let (dynamic, dynamic_shift) = match (s.dynamic, extra.dynamic) {
+            (Some(d), None) => (Some(d), s.dynamic_shift),
+            (None, Some(d)) => (Some(d), extra.dynamic_shift),
+            _ => (None, 0),
+        };
         if !self.high_half(hi, high)
             && !(dynamic.is_some() && high.is_some_and(|h| self.carried(hi, h)))
         {
@@ -995,7 +1110,8 @@ impl<'a> Tracer<'a> {
         Ok(Address {
             param,
             offset: s.offset.wrapping_add(extra.offset),
-            dynamic: s.dynamic.or(extra.dynamic),
+            dynamic,
+            dynamic_shift,
         })
     }
 
@@ -1204,6 +1320,7 @@ impl<'a> Tracer<'a> {
                     base: None,
                     offset: 0,
                     dynamic: None,
+                    dynamic_shift: 0,
                 },
             )?;
             return Ok(Source::Built {
@@ -1767,7 +1884,7 @@ impl<'a> Tracer<'a> {
             self.runs(site, known)?;
             let a = address(site)?;
             let want = a0.offset.wrapping_add(4 * (first + k) as u32);
-            if (a.param, a.dynamic) != (a0.param, a0.dynamic)
+            if (a.param, a.dynamic, a.dynamic_shift) != (a0.param, a0.dynamic, a0.dynamic_shift)
                 || a.offset.wrapping_add(4 * dword as u32) != want
             {
                 return Err("a descriptor read from the first lane of loads that do not line up");
@@ -2513,6 +2630,7 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            dynamic_shift: 0,
         }
     }
 
@@ -4147,5 +4265,31 @@ pub(crate) mod tests {
             "guarded join should resolve the immediate sampler from the live arm: {:?}",
             r.descriptors
         );
+    }
+
+    #[test]
+    fn lshl_add_addresses_resolve_to_root_descriptor_with_shift() {
+        // s[0:1] is a root descriptor, s2 is a dynamic index.
+        // s_lshl<n>_add_u32 s4, s2, s0 + s_addc_u32 s5, s1, 0 must stay tied
+        // to param 0 with dynamic_shift = n instead of falling back to MEMORY.
+        for (op, shift) in [(0x2Eu32, 1u8), (0x2F, 2), (0x30, 3), (0x31, 4)] {
+            let r = track_words(
+                &[
+                    0x8004_0002 | (op << 23), // s_lshl<n>_add_u32 s4, s2, s0
+                    0x8205_8001,              // s_addc_u32 s5, s1, 0
+                    0xF400_0182,
+                    0xFA00_0000,              // s_load_dword s6, s[4:5], null
+                    S_ENDPGM,
+                ],
+                &[param(Descriptor, 0, 2), param(Constants, 2, 1)],
+                HwStage::Cs,
+            );
+            assert_eq!(r.scalar.len(), 1, "shift={shift}");
+            let addr = r.scalar[0].1;
+            assert_eq!(addr.param, 0, "must resolve to root descriptor, not MEMORY (shift={shift})");
+            assert_eq!(addr.offset, 0);
+            assert!(addr.dynamic.is_some());
+            assert_eq!(addr.dynamic_shift, shift);
+        }
     }
 }
