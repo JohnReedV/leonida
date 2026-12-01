@@ -705,10 +705,26 @@ fn counted_loop(adds: usize, bound: u16) -> Vec<u32> {
     w
 }
 
+/// `LEONIDA_FIXED_TRIPS` for this thread's lowerings.
+fn fixed_trips(on: bool) {
+    super::trips::FIXED_TRIPS_FOR_TESTS.set(Some(on));
+}
+
+/// Off by default: a pixel loop of 1,024 iterations keeps the pixel cap.
+#[test]
+fn fixed_trip_loops_keep_the_cap_with_the_switch_off() {
+    fixed_trips(false);
+    assert_eq!(
+        lower_pixel(&counted_loop(1, 0x400)).unwrap().loop_caps,
+        [128]
+    );
+}
+
 /// A pixel loop whose count the program fixes runs it in full, above the
 /// pixel cap of 128: 1,024 samples one, two or four to an iteration.
 #[test]
 fn a_loop_of_constant_trip_count_runs_every_iteration() {
+    fixed_trips(true);
     let cases = [
         (1, 0x400, 1024),
         (2, 0x400, 512),
@@ -723,9 +739,15 @@ fn a_loop_of_constant_trip_count_runs_every_iteration() {
     // Below the cap the cap stays.
     assert_eq!(lower_pixel(&counted_loop(1, 10)).unwrap().loop_caps, [128]);
     // Up to the ceiling (2^16) the loop's own count.
-    assert_eq!(lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps, [0x7FFF]);
+    assert_eq!(
+        lower_pixel(&counted_loop(1, 0x7FFF)).unwrap().loop_caps,
+        [0x7FFF]
+    );
     // Never meeting the bound (2 at a time to an odd 0x401), or past the ceiling: the cap.
-    assert_eq!(lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps, [128]);
+    assert_eq!(
+        lower_pixel(&counted_loop(2, 0x401)).unwrap().loop_caps,
+        [128]
+    );
     let past = [
         0xBE82_0380, // s_mov_b32 s2, 0
         0x8102_8102, // s_add_i32 s2, s2, 1
@@ -743,6 +765,7 @@ fn a_loop_of_constant_trip_count_runs_every_iteration() {
 /// A loop whose bound is data keeps the cap: read from a buffer, or from user data.
 #[test]
 fn a_loop_bounded_by_data_keeps_the_cap() {
+    fixed_trips(true);
     let from = |head: &[u32], cmp: u32| {
         let mut w = head.to_vec();
         w.extend([
@@ -759,11 +782,18 @@ fn a_loop_bounded_by_data_keeps_the_cap() {
     let code: Vec<u8> = loaded.iter().flat_map(|w| w.to_le_bytes()).collect();
     let p = ir::build(&code, false, 8).unwrap();
     let defs = super::trips::defs(&p);
-    let header = p.blocks.iter().position(|b| b.preds.len() == 2).expect("a loop");
+    let header = p
+        .blocks
+        .iter()
+        .position(|b| b.preds.len() == 2)
+        .expect("a loop");
     let preds = &p.blocks[header].preds;
     let latch = preds.iter().copied().find(|&q| q >= header).unwrap();
     let entries: Vec<usize> = preds.iter().copied().filter(|&q| q != latch).collect();
-    assert_eq!(super::trips::constant_trip(&p, &defs, header, latch, &entries), None);
+    assert_eq!(
+        super::trips::constant_trip(&p, &defs, header, latch, &entries),
+        None
+    );
     // A root constant (s0) as the bound, in compute: the compute cap.
     let constants = || vec![root(RootType::Constants, 0, 0)];
     // s_cmp_eq_u32 s2, s0
@@ -780,6 +810,7 @@ fn a_loop_bounded_by_data_keeps_the_cap() {
 /// set again in the body keeps the cap.
 #[test]
 fn constant_trips_count_down_swap_and_compare_signed() {
+    fixed_trips(true);
     let caps = |w: &[u32]| lower_pixel(w).unwrap().loop_caps;
     let down = [
         0xBE82_03FF, // s_mov_b32 s2, 0x400
@@ -819,4 +850,52 @@ fn constant_trips_count_down_swap_and_compare_signed() {
         S_ENDPGM,
     ];
     assert_eq!(caps(&reset), [128]);
+}
+
+/// A loop of fixed count nested with a loop bounded by data keeps the cap, either way round:
+/// the data-bound loop runs to its cap on every pass of the other one. Two fixed loops one
+/// after the other run in full. (Compute, cap 4,096, bound s0 a root constant.)
+#[test]
+fn a_fixed_loop_nested_with_a_data_bound_one_keeps_the_cap() {
+    fixed_trips(true);
+    let caps = |w: &[u32]| {
+        let constants = vec![root(RootType::Constants, 0, 0)];
+        lower_with(w, constants, vec![]).unwrap().loop_caps
+    };
+    let fixed_around_data = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE83_0380, // s_mov_b32 s3, 0 (outer header)
+        0x8103_8103, // s_add_i32 s3, s3, 1 (inner header)
+        0xBF06_0003, // s_cmp_eq_u32 s3, s0
+        0xBF84_FFFD, // s_cbranch_scc0 to the inner add
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xB182_2000, // s_cmpk_eq_i32 s2, 0x2000
+        0xBF84_FFF9, // s_cbranch_scc0 to the outer header
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&fixed_around_data), [4096, 4096]);
+    let data_around_fixed = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE83_0380, // s_mov_b32 s3, 0 (outer header)
+        0x8103_8103, // s_add_i32 s3, s3, 1 (inner header)
+        0xB183_2000, // s_cmpk_eq_i32 s3, 0x2000
+        0xBF84_FFFD, // s_cbranch_scc0 to the inner add
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xBF06_0002, // s_cmp_eq_u32 s2, s0
+        0xBF84_FFF9, // s_cbranch_scc0 to the outer header
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&data_around_fixed), [4096, 4096]);
+    let in_turn = [
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xB182_2000, // s_cmpk_eq_i32 s2, 0x2000
+        0xBF84_FFFD, // s_cbranch_scc0 to the first add
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0x8103_8103, // s_add_i32 s3, s3, 1
+        0xB183_3000, // s_cmpk_eq_i32 s3, 0x3000
+        0xBF84_FFFD, // s_cbranch_scc0 to the second add
+        S_ENDPGM,
+    ];
+    assert_eq!(caps(&in_turn), [0x2000, 0x3000]);
 }

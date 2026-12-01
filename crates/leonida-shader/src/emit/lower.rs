@@ -11619,10 +11619,9 @@ impl<'a> Lower<'a> {
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
-        // stop reading data that is not there yet.) A loop whose count the
-        // program fixes cannot run away on missing data, so it runs that
-        // count (at most `trips::TRIP_CEILING`): the loops that fill the
-        // environment BRDF table, 256 and 512 iterations, were cut to 128.
+        // stop reading data that is not there yet.) With `LEONIDA_FIXED_TRIPS=1`
+        // a loop whose count the program fixes, nested with no other loop,
+        // runs that count instead (`trips::fixed_trips`).
         let own = self.trips.get(&h).copied().unwrap_or(0);
         match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => own.max(1 << 7),

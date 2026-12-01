@@ -1,9 +1,10 @@
 //! Loops whose trip count the program fixes ([`constant_trip`]): exempt from
 //! the stage's iteration cap (`Lower::loop_cap`), which is there for loops
-//! whose count comes from data. A child module of `lower.rs`, which is near
-//! the policy's size cap, so it shares the emitter's state.
+//! whose count comes from data, while [`fixed_trips`] is on (VIctory-NVIDIA
+//! 1d536280, 04ad9975). A child module of `lower.rs`, which is near the
+//! policy's size cap, so it shares the emitter's state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, VCC, Value};
@@ -11,6 +12,31 @@ use crate::ir::{Exit, Inst, Program, Reg, VCC, Value};
 /// The most iterations a loop of constant trip count runs uncapped; one
 /// that runs longer keeps the stage's cap.
 pub(super) const TRIP_CEILING: u32 = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// [`fixed_trips`] for the tests of one thread.
+    pub(super) static FIXED_TRIPS_FOR_TESTS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_FIXED_TRIPS=1`: a loop whose trip count the program fixes, and
+/// that is neither inside another loop nor holds one, runs that count (up to
+/// [`TRIP_CEILING`]) instead of being cut at the stage's cap (128 a pixel).
+/// The pixel loops that fill the environment BRDF table run 256 and 512
+/// iterations and were cut at 128. Off by default: it raises a pixel loop's
+/// limit up to 512 times, the higher caps tried before lost the card, and it
+/// has not been run on a GPU. A fixed loop can still leave early on data
+/// (a `break`) on the console and run its whole count here. Part of the
+/// translation: the shader cache keys on it (`leonida-gpu`'s `KEYED`).
+pub(super) fn fixed_trips() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIXED_TRIPS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FIXED_TRIPS").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// Where each value is written: (block, instruction), or a phi (block,
 /// `None`).
@@ -32,31 +58,65 @@ pub(super) fn defs(p: &Program) -> Defs {
 }
 
 impl super::Lower<'_> {
-    /// Loop headers' constant trip counts (`Lower::trips`): loops of one
-    /// back edge only.
+    /// Loop headers' constant trip counts (`Lower::trips`) while
+    /// [`fixed_trips`] is on: loops of one back edge that hold no other loop
+    /// and sit in none. A loop bounded by data starts its count again on
+    /// every entry, so nested with a fixed loop either way round it runs to
+    /// its cap on every pass of the other: the fixed count would multiply
+    /// that cap.
     pub(super) fn find_trips(&mut self) {
-        if self.counters.is_empty() {
-            return;
-        }
-        let p = self.x.p;
-        let defs = defs(p);
         let mut headers: Vec<usize> = self.counters.keys().copied().collect();
         headers.sort_unstable();
-        for h in headers {
-            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
-                .preds
+        if fixed_trips() && !headers.is_empty() {
+            let p = self.x.p;
+            let defs = defs(p);
+            let edges: Vec<_> = headers.iter().map(|&h| self.loop_edges(h)).collect();
+            let bodies: Vec<_> = headers
                 .iter()
-                .copied()
-                .filter(|&q| self.block[q].is_some())
-                .partition(|&q| self.rpo[h] <= self.rpo[q]);
-            if let [latch] = back[..]
-                && let Some(n) = constant_trip(p, &defs, h, latch, &entries)
-            {
-                self.trips.insert(h, n);
+                .zip(&edges)
+                .map(|(&h, (back, _))| self.loop_body(h, back))
+                .collect();
+            for (i, (&h, (back, entries))) in headers.iter().zip(&edges).enumerate() {
+                let alone = headers
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &g)| i == j || !(bodies[i].contains(&g) || bodies[j].contains(&h)));
+                if alone
+                    && let [latch] = back[..]
+                    && let Some(n) = constant_trip(p, &defs, h, latch, entries)
+                {
+                    self.trips.insert(h, n);
+                }
             }
-            #[cfg(test)]
+        }
+        #[cfg(test)]
+        for &h in &headers {
             self.loop_caps.push(self.loop_cap(h));
         }
+    }
+
+    /// Loop `h`'s reachable predecessors: (back edges, entries).
+    fn loop_edges(&self, h: usize) -> (Vec<usize>, Vec<usize>) {
+        self.x.p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| self.block[q].is_some())
+            .partition(|&q| self.rpo[h] <= self.rpo[q])
+    }
+
+    /// Loop `h`'s blocks: `h` and those that reach one of its back edges
+    /// (`back`) without passing `h`.
+    fn loop_body(&self, h: usize, back: &[usize]) -> HashSet<usize> {
+        let mut body = HashSet::from([h]);
+        let mut todo = back.to_vec();
+        while let Some(q) = todo.pop() {
+            if body.insert(q) {
+                let preds = self.x.p.blocks[q].preds.iter().copied();
+                todo.extend(preds.filter(|&r| self.block[r].is_some()));
+            }
+        }
+        body
     }
 }
 

@@ -62,6 +62,8 @@ const KEYED: &[&str] = &[
     "LEONIDA_THREAD_TICKET",
     "LEONIDA_LDS_LOOP_ATOMICS",
     "LEONIDA_LDS_BOUNDS",
+    // loops of fixed count past the stage's loop cap (`emit/trips.rs`)
+    "LEONIDA_FIXED_TRIPS",
     // the AMD compiler workarounds (`leonida-shader`'s `emit/amd.rs`)
     "LEONIDA_ANNOTATE_LOCAL",
     "LEONIDA_SIZE_HANDLE",
@@ -533,6 +535,12 @@ mod tests {
         ] {
             assert!(KEYED.contains(&name), "{name}");
         }
+    }
+
+    /// A translation made with fixed-count loops run in full is never served to a run without.
+    #[test]
+    fn fixed_trip_loops_are_part_of_the_key() {
+        assert!(KEYED.contains(&"LEONIDA_FIXED_TRIPS"));
     }
 
     #[test]

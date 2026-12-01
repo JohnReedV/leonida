@@ -1,4 +1,4 @@
-# A loop whose trip count the program fixes runs it in full, past the stage's loop cap
+# A loop whose trip count the program fixes runs it in full, past the stage's loop cap (opt-in)
 
 Ported from trustno1-coder/VIctory-NVIDIA 1d536280 and its follow-up 04ad9975 (both by
 CowboyBingus, merged upstream as ff6f5e64), renamed and fitted to
@@ -16,9 +16,10 @@ iterations; cut at 128 the table is never written in full and indirect light com
 than on the console (VIctory-Neo 8e00faa measured half to two thirds of the console's).
 
 A loop whose counter starts from a constant, steps by constants and leaves on a compare with a
-constant cannot run away on missing data. Such a loop now gets its own trip count as its limit,
-when that count is above the stage's cap and at most 65,536 (`trips::TRIP_CEILING`). Every other
-loop keeps the stage's cap. The analysis is structural: no program list, no hashes.
+constant has a count no missing data can raise. With `LEONIDA_FIXED_TRIPS=1` such a loop gets its
+own trip count as its limit, when that count is above the stage's cap and at most 65,536
+(`trips::TRIP_CEILING`), and when it is nested with no other loop (see below). Every other loop
+keeps the stage's cap. The analysis is structural: no program list, no hashes.
 
 What counts as a fixed trip count (`crates/leonida-shader/src/emit/trips.rs`, `constant_trip`):
 
@@ -38,10 +39,35 @@ right. The analysis lives in its own file because `lower.rs` is within a few KiB
 
 ## Switch
 
-None; it is on for everyone, as upstream merged it. The cap protects against loops that run away
-on data the host does not have; a loop of fixed count runs exactly the iterations the console
-runs, so it cannot run away that way. In a diagnostics build, `LEONIDA_SHADER_LOOP_LIMIT` still
-names one limit for every loop, this one included, which turns the exemption off for a test.
+`LEONIDA_FIXED_TRIPS=1`, off by default (read in `trips.rs`, `fixed_trips`). Upstream merged it on
+for everyone, but here it might lose the device and nothing has been run on a GPU yet:
+
+- it raises a pixel loop's limit from 128 up to 65,536, 512 times, and the comment at the cap in
+  `lower.rs` records that caps of 1,024, 4,096 and 65,536 for every loop lost the card;
+- a fixed loop can also leave early on data (a `break` on a value the host has not mirrored): the
+  console leaves, the host runs the whole fixed count. The count still bounds it, but it is no
+  longer the console's work;
+- in a release build the only other way out, `LEONIDA_SHADER_LOOP_LIMIT`, does not exist.
+
+It is part of the shader cache key (`KEYED` in `crates/leonida-gpu/src/shader_cache.rs`), so a
+change of it translates every shader again. In a diagnostics build `LEONIDA_SHADER_LOOP_LIMIT`
+still names one limit for every loop, which overrides it. The opt-in profile `fixed-trips` in
+`gpu-profiles.json` sets it (`-Profile fixed-trips`, or `LEONIDA_PROFILE=fixed-trips`); no match
+turns it on. To try it, do the before/after unattended runs `CLAUDE.md` describes with that
+profile; turn it on by default only once those show no device loss and a picture closer to the
+console.
+
+### Nested loops
+
+A loop's counter starts again at 0 on every entry. A fixed loop of 8,192 around a loop bounded by
+data would then run that loop to its cap on each of its 8,192 passes, where before the cap held
+the outer loop to 128 (or 4,096 in compute) passes too; the other way round, a data-bound loop that
+runs to its cap would run a fixed inner loop of up to 65,536 on every pass. In a pixel program
+that is up to 65,536 x 128, about 8.4 million iterations, past the million a pixel that lost the
+card. So the exemption only goes to a loop that holds no other loop and sits in none (its body is
+the blocks that reach its back edge without passing its header). Two fixed loops one after the
+other both run in full. A nest of fixed loops keeps the cap; no real program with a nested shape
+is known here, so this costs nothing known.
 
 Not covered and still cut at the stage's cap:
 
@@ -50,7 +76,9 @@ Not covered and still cut at the stage's cap:
 - a loop with more than one back edge (a `continue`), or whose test sits in the header with an
   unconditional jump back;
 - a loop whose test is a vector compare (`v_cmp`, `s_cbranch_vccz`, `s_cbranch_execz`);
-- a fixed count above 65,536.
+- a fixed count above 65,536;
+- a fixed loop inside another loop, or one that holds another loop;
+- every loop while `LEONIDA_FIXED_TRIPS` is not `1`.
 
 VIctory-Neo 8e00faa took the other route: a list of program hashes whose pixel loops get a cap of
 4,096 whatever their shape. That covers loops of the listed programs that this rule misses, a count
@@ -60,8 +88,19 @@ with the loop's exact count, but only loops of the shape above.
 
 ## Tests
 
-`crates/leonida-shader/src/emit/lower_tests.rs`, with made-up programs:
+`crates/leonida-shader/src/emit/lower_tests.rs`, with made-up programs. Each test sets the switch
+for its own thread (`trips::FIXED_TRIPS_FOR_TESTS`); the ones below turn it on unless they say
+otherwise.
 
+- `fixed_trip_loops_keep_the_cap_with_the_switch_off`: with the switch off, the pixel loop of
+  1,024 iterations keeps 128.
+- `a_fixed_loop_nested_with_a_data_bound_one_keeps_the_cap`: in compute (cap 4,096), a fixed
+  loop of 8,192 around a loop bounded by a root constant, and the other way round, both keep
+  4,096; fixed loops of 8,192 and 12,288 one after the other keep their counts. Without the
+  nesting rule the first case would give the outer loop 8,192 (read from the code; the test was
+  not run with the rule taken out).
+- `fixed_trip_loops_are_part_of_the_key` in `crates/leonida-gpu/src/shader_cache.rs`: the switch
+  is in `KEYED`.
 - `a_loop_of_constant_trip_count_runs_every_iteration`: a pixel loop of 1,024 iterations (and 512,
   256 and 128) keeps its count; a short loop keeps 128; 2^16 is allowed and 2^16 + 1 is not; a
   bound the counter never meets keeps the cap. With the exemption taken out, the 1,024 case
