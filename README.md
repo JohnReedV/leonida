@@ -270,6 +270,15 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
+If plants or wet ground outdoors turn magenta or purple (seen on NVIDIA), try the opt-in
+`bvh-miss` profile: add `bvh-miss` to your `profiles` line the same way, then launch normally.
+The first start after that translates the shaders again, so it stutters for a while. Remove
+`bvh-miss` to turn it off. It loses some light bounced off nearby surfaces, so a few dim rooms
+can look a little darker. It turns itself off when `LEONIDA_BVH_BUILDER=1` is set, even though
+that switch alone does not light anything yet, so the magenta can come back with it.
+It has not been measured on this project yet. See the
+[note](docs/notes/2026-11-30-bvh-miss.md).
+
 The `proton` preset already includes the pipeline-wait workaround. To select it alone, add
 `proton-pipeline-wait` to your existing
 `profiles` list and launch normally. It limits repeated waits for one unfinished pipeline to

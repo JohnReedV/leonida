@@ -285,6 +285,45 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`bvh_miss`] for the tests of one thread.
+    static BVH_MISS_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_BVH_MISS=1`: the ray-tracing node test misses every node without
+/// reading it or asking the directory of title memory for it: a box gives no
+/// child, any other node the triangle miss, so a walk ends at its first node.
+/// While the structure builder is off (`LEONIDA_BVH_BUILDER` unset, as for
+/// everyone by default) the structures are never built, and the programs that
+/// walk them read whatever lies in their memory: on an RTX 4070 Ti SUPER the
+/// screen-probe traces turned those false hits into magenta light on plants
+/// (VIctory-Neo 0721b91). Never with `LEONIDA_BVH_BUILDER=1`, as in Neo, even
+/// though that switch alone does not make the builder run yet (a run keeps it
+/// off while any of its pipelines is missing), so the walk can still read
+/// unbuilt memory then. Off by default: light bounced off nearby surfaces is
+/// lost, and it was not measured here. Part of the translation: the shader
+/// cache keys on it (`leonida-gpu`'s does, while it is on).
+pub fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BVH_MISS_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bvh_miss_of(
+            std::env::var_os("LEONIDA_BVH_MISS").as_deref(),
+            std::env::var_os("LEONIDA_BVH_BUILDER").as_deref(),
+        )
+    })
+}
+
+/// [`bvh_miss`] with these values of `LEONIDA_BVH_MISS` and
+/// `LEONIDA_BVH_BUILDER`. Pure, for testing.
+fn bvh_miss_of(miss: Option<&std::ffi::OsStr>, builder: Option<&std::ffi::OsStr>) -> bool {
+    miss.is_some_and(|v| v == "1") && !builder.is_some_and(|v| v == "1")
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
