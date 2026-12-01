@@ -8945,9 +8945,35 @@ impl Batch {
 
     fn update_part(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], many: bool, part: usize, i: usize) {
         if many {
+            debug_assert!(part <= 32);
+            let slice = &spans[i * part..(i * part + part).min(spans.len())];
+            let mut probes = [crate::shadow::RefreshProbe::Slow; 32];
+            let mut any_ranged = false;
+            for (slot, (shadow, from, to)) in probes.iter_mut().zip(slice) {
+                let p = shadow.refresh_probe(*from, *to - *from);
+                any_ranged |= matches!(p, crate::shadow::RefreshProbe::Ranged { .. });
+                *slot = p;
+            }
+            let mut skip = [false; 32];
+            if any_ranged {
+                crate::watch::with_journal(|jv| {
+                    for (k, &p) in probes[..slice.len()].iter().enumerate() {
+                        if let crate::shadow::RefreshProbe::Ranged { from, to, since } = p
+                            && jv.unchanged_ranged(from, to, since)
+                        {
+                            skip[k] = true;
+                            #[cfg(feature = "diagnostics")]
+                            crate::shadow::Shadow::count_unchanged(from, to);
+                        }
+                    }
+                });
+            }
             let mut skipped = 0u64;
-            for (shadow, from, to) in &spans[i * part..(i * part + part).min(spans.len())] {
-                if shadow.nothing_new(*from, *to - *from) {
+            for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                if skip[k]
+                    || matches!(probes[k], crate::shadow::RefreshProbe::Skip)
+                    || shadow.nothing_new(*from, *to - *from)
+                {
                     skipped += 1;
                 } else {
                     Self::update(shadow, *from, *to);

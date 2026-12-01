@@ -384,7 +384,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    if patch::on() && patch::is_replacement(code) {
+    if patch::is_replacement(rip, code) {
         // Fetched before another thread patched it: it runs again, patched.
         patch::stale();
         return CONTINUE_EXECUTION;
@@ -456,6 +456,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             KINDS[K_LOOP12].fetch_add(1, Relaxed);
+            if len == 12 && patch::clzero_on() {
+                // SAFETY: the processor just refused the 12-byte clzero loop at `rip`.
+                unsafe { patch::clzero_loop(rip, &code[..12]) };
+            }
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             let regs: [u64; 16] = [
                 ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,

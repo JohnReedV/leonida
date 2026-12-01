@@ -236,19 +236,34 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
+        // Batch pairs in a 4 KiB cacheable stack buffer and flush sequentially
+        // so write-combined upload memory receives full 64-byte bursts.
+        const BATCH: usize = 512;
+        let mut stage = [[0u32; 2]; BATCH];
+        let mut n = 0usize;
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+                // ranges).
+                let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                stage[n] = [offset as u32, word];
+                n += 1;
+                if n == BATCH {
+                    // SAFETY: inside `memory`, which has room for every pair,
+                    // disjoint per work item.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(stage.as_ptr(), to, n);
+                        to = to.add(n);
+                    }
+                    n = 0;
                 }
             }
+        }
+        if n > 0 {
+            // SAFETY: inside `memory`, remaining pairs for this work item.
+            unsafe { std::ptr::copy_nonoverlapping(stage.as_ptr(), to, n) };
         }
     };
     if work.len() == 1 {

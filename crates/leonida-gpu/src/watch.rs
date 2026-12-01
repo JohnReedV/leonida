@@ -54,11 +54,18 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Pages per coarse high-water-mark chunk (`64 * 64 KiB = 4 MiB`).
+const CHUNK_SHIFT: usize = 6;
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        let chunk = self.chunk_max.entry(page >> CHUNK_SHIFT).or_insert(0);
+        if now > *chunk {
+            *chunk = now;
+        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -70,6 +77,44 @@ impl Journal {
             }
         }
         before
+    }
+
+    /// Stores `asked` sorted and coalesced so [`ahead_covers`] runs in O(log n).
+    fn set_ahead(&mut self, mut asked: Vec<(usize, usize)>) {
+        asked.sort_unstable();
+        let mut out = 0usize;
+        for i in 0..asked.len() {
+            let (a, b) = asked[i];
+            if out > 0 && a <= asked[out - 1].1 {
+                asked[out - 1].1 = asked[out - 1].1.max(b);
+            } else {
+                asked[out] = (a, b);
+                out += 1;
+            }
+        }
+        asked.truncate(out);
+        self.ahead = asked;
+    }
+
+    /// Whether `[first, last)` lies inside a range asked ahead.
+    fn ahead_covers(&self, first: usize, last: usize) -> bool {
+        let idx = self.ahead.partition_point(|&(a, _)| a <= first);
+        idx > 0 && self.ahead[idx - 1].1 >= last
+    }
+
+    /// Whether no page in `[first, last)` was written after asking `since`.
+    fn range_unchanged_since(&self, first: usize, last: usize, since: u64) -> bool {
+        if since == 0 {
+            return false;
+        }
+        if first >= last {
+            return true;
+        }
+        let (c0, c1) = (first >> CHUNK_SHIFT, (last - 1) >> CHUNK_SHIFT);
+        if c1 - c0 < 16 && (c0..=c1).all(|c| self.chunk_max.get(&c).copied().unwrap_or(0) <= since) {
+            return true;
+        }
+        self.written.range(first..last).all(|(_, &write)| write <= since)
     }
 
     /// The parts of `page` written by an asking after `taken`.
@@ -85,6 +130,9 @@ impl Journal {
 /// the asking it took the page at): the parts to take again, a bit for each
 /// 4 KiB, in the same order.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
     pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
 }
@@ -121,13 +169,15 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Coarse 4 MiB chunk (`page >> CHUNK_SHIFT`) → highest asking in `written`.
+    chunk_max: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
     parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
-    /// from the journal, without another kernel call.
+    /// from the journal, without another kernel call. Sorted and coalesced.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -144,6 +194,7 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    chunk_max: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -430,7 +481,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    j.set_ahead(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -633,7 +684,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     j.kept = !asked.is_empty();
     JOURNAL_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead = asked;
+    j.set_ahead(asked);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -719,9 +770,7 @@ fn ask_run(
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    j.ahead_covers(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -740,7 +789,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| j.ahead_covers(first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -826,6 +875,34 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Read-only handle to the write-watch journal held across a batch of
+/// lock-free [`JournalView::unchanged_ranged`] checks (so many spans share one
+/// `JOURNAL` read lock without ever nesting a shadow lock inside it).
+pub(crate) struct JournalView<'a>(std::sync::RwLockReadGuard<'a, Journal>);
+
+impl JournalView<'_> {
+    /// Whether `[start, end)` is known unchanged since whole-range asking
+    /// `ranged` (`ranged != 0`), without acquiring any shadow lock.
+    pub(crate) fn unchanged_ranged(&self, start: usize, end: usize, ranged: u64) -> bool {
+        if ranged == 0 {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        (known || self.0.ahead_covers(first, last)) && self.0.range_unchanged_since(first, last, ranged)
+    }
+}
+
+/// Runs `f` with a shared [`JournalView`] held across the call.
+pub(crate) fn with_journal<R>(f: impl FnOnce(&JournalView<'_>) -> R) -> R {
+    let view = JournalView(journal());
+    f(&view)
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -841,8 +918,11 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !j.ahead_covers(first, last) {
         return false;
+    }
+    if ranged != 0 && j.range_unchanged_since(first, last, ranged) {
+        return true;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
@@ -3683,6 +3763,7 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            chunk_max: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

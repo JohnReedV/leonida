@@ -3384,6 +3384,11 @@ impl HostHeap {
         self.tabled_in(index, read, crate::frame::current());
     }
 
+    /// [`HostHeap::texture_slot_tabled`] with a caller-supplied `frame`.
+    pub(crate) fn texture_slot_tabled_in(&self, index: u32, read: bool, frame: u64) {
+        self.tabled_in(index, read, frame);
+    }
+
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
     fn tabled_in(&self, index: u32, read: bool, frame: u64) {
         self.tabled_in_as(index, read, frame, tabled_reread());
@@ -3496,6 +3501,11 @@ impl HostHeap {
     /// what it holds is the draw's to make ([`HostHeap::copied_tabled`]).
     pub(crate) fn slot_tabled(&self, index: u32) {
         self.tabled_in(index, false, crate::frame::current());
+    }
+
+    /// [`HostHeap::slot_tabled`] with a caller-supplied `frame`.
+    pub(crate) fn slot_tabled_in(&self, index: u32, frame: u64) {
+        self.tabled_in(index, false, frame);
     }
 
     /// The title slots that hold buffer views.
@@ -3763,11 +3773,16 @@ impl HostHeap {
     /// `None` (the slot is not made): not a view kept so.
     #[cfg(test)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
-        self.make_listed_inner(recording, words, index, None, None)
+        let mut out = None;
+        match self.make_listed_inner(recording, words, index, None, None, |listed, _| out = Some(*listed)) {
+            ListedOutcome::Done => out,
+            ListedOutcome::Constant(..) | ListedOutcome::Fallback => None,
+        }
     }
 
-    /// [`make_listed`] queueing descriptor copies into `copies` and appending
-    /// any replaced resource to `retired`.
+    /// [`make_listed`] queueing descriptor copies into `copies`, appending any
+    /// replaced resource to `retired`, and invoking `on_listed` in place under
+    /// the single `LIST_VIEWS` lookup (avoiding view cloning and extra probes).
     pub(crate) fn make_listed_with(
         &self,
         recording: u64,
@@ -3775,8 +3790,9 @@ impl HostHeap {
         index: u32,
         copies: &mut CopyBatch,
         retired: &mut Vec<ID3D12Resource>,
-    ) -> Option<Listed> {
-        self.make_listed_inner(recording, words, index, Some(copies), Some(retired))
+        on_listed: impl FnOnce(&mut Listed, &View),
+    ) -> ListedOutcome {
+        self.make_listed_inner(recording, words, index, Some(copies), Some(retired), on_listed)
     }
 
     fn make_listed_inner(
@@ -3786,16 +3802,30 @@ impl HostHeap {
         index: u32,
         mut copies: Option<&mut CopyBatch>,
         retired: Option<&mut Vec<ID3D12Resource>>,
-    ) -> Option<Listed> {
+        on_listed: impl FnOnce(&mut Listed, &View),
+    ) -> ListedOutcome {
         if self.sampler {
-            return None;
+            return ListedOutcome::Fallback;
+        }
+        // Constant views copy per-draw scratch bytes and are never cached in
+        // `ListViews`; short-circuit before hashing or borrowing TLS.
+        if words[2] >> super::KIND_SHIFT == super::CONSTANT {
+            return match super::view_at(words[1], words[2]) {
+                Some(View::Constant(address, size)) => ListedOutcome::Constant(address, size),
+                _ => ListedOutcome::Fallback,
+            };
         }
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                let Some(fresh) = ListViews::new() else {
+                    return ListedOutcome::Fallback;
+                };
+                *views = Some(fresh);
             }
-            let views = views.as_mut()?;
+            let Some(views) = views.as_mut() else {
+                return ListedOutcome::Fallback;
+            };
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
@@ -3804,20 +3834,26 @@ impl HostHeap {
             let next_at = 2 * views.made.len() as u32;
             let (start, step) = (views.start, views.step);
             let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
-            let made: &ListView = match views.made.entry(words) {
+            let made: &mut ListView = match views.made.entry(words) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let view = super::view_at(words[1], words[2])?;
-                    // (A constant buffer's bytes are copied for each draw.)
-                    if next_at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                        return None;
+                    let Some(view) = super::view_at(words[1], words[2]) else {
+                        return ListedOutcome::Fallback;
+                    };
+                    if let View::Constant(address, size) = view {
+                        return ListedOutcome::Constant(address, size);
+                    }
+                    if next_at >= ListViews::SLOTS {
+                        return ListedOutcome::Fallback;
                     }
                     let twin = twinned(&view);
                     let mut image_class = None;
-                    let kept = make_classified(
+                    let Some(kept) = make_classified(
                         &view, slot_at(next_at), Some(slot_at(next_at + 1)),
                         (!self.image_classes.is_empty()).then_some(&mut image_class),
-                    )?;
+                    ) else {
+                        return ListedOutcome::Fallback;
+                    };
                     let stride_word = view_stride_word(&view);
                     let listed = Listed {
                         kind: crate::draw::view_kind(&view),
@@ -3842,7 +3878,8 @@ impl HostHeap {
             if !self.image_classes.is_empty() && let Some(kind) = made.image_class {
                 self.set_image_class(index, kind);
             }
-            Some(made.listed)
+            on_listed(&mut made.listed, &made.view);
+            ListedOutcome::Done
         })
     }
 
@@ -3910,6 +3947,7 @@ impl HostHeap {
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
         if let Some(made) = self.twins.get(index as usize)
+            && made.load(std::sync::atomic::Ordering::Relaxed)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
             null_buffer_view(self.at(self.raw + index));
@@ -7783,28 +7821,18 @@ impl ListViews {
     }
 }
 
+/// Outcome of [`HostHeap::make_listed_with`].
+pub(crate) enum ListedOutcome {
+    /// Cached descriptor copied and caller callback ran under the same lookup.
+    Done,
+    /// Constant buffer view decoded directly from the record without caching.
+    Constant(u64, u32),
+    /// Caller should fall back to standard per-slot view creation.
+    Fallback,
+}
+
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
-    LIST_VIEWS.with(|views| {
-        let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
-    })
-}
-
-/// Notes what is known of the record `words` in `recording`.
-pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
-    LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
-        }
-    });
 }
 
 /// Whether a list makes a view its tables hold once (`LEONIDA_LIST_VIEWS=0`:

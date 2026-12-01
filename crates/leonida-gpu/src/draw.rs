@@ -4836,12 +4836,13 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let frame = crate::frame::current();
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                    host.slot_tabled_in(title + k, frame);
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -4854,58 +4855,81 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
-                // A view this list has made before: its descriptor copied,
-                // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) =
-                        host.make_listed_with(recording, words, index, &mut self.copy_batch, &mut self.retired)
-                {
-                    let kind = group
-                        .entry(k)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
-                    if let Some(kind) = kind {
-                        let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
-                                TESTED_DEPTH.set((tested.0, true));
-                            }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
-                        }
-                    }
-                    // (Told once per record and recording; with
-                    // `LEONIDA_TABLED_REREAD=1` also of a slot the queue
-                    // holds again since: written after its first read.)
-                    if let Some(title) = title_first
-                        && listed.texture
-                        && (listed.tabled != Some((title + k, kind.is_some()))
-                            || (crate::descriptor::host::tabled_reread()
-                                && kind.is_some()
-                                && host.texture_slot_queued(title + k)))
-                    {
-                        listed.tabled = Some((title + k, kind.is_some()));
-                        host.texture_slot_tabled(title + k, kind.is_some());
-                        if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                        }
-                    }
-                    if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
+                let handle = table + u64::from(k) * 32;
+                let Some(words) = crate::descriptor::record_at(handle) else {
+                    host.make_null_with(index, &mut self.retired);
+                    if group.entry(k).is_some() {
+                        once!(slot, "a table entry without a view");
                     }
                     continue;
+                };
+                // A view this list has made before: its descriptor copied,
+                // and nothing more if nothing changed in the list since.
+                if list_views {
+                    match host.make_listed_with(
+                        recording,
+                        words,
+                        index,
+                        &mut self.copy_batch,
+                        &mut self.retired,
+                        |listed, view| {
+                            let kind = group
+                                .entry(k)
+                                .map(|u| u.kind)
+                                .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                            if let Some(kind) = kind {
+                                let tested = TESTED_DEPTH.get();
+                                if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                                    if listed.ready.2 {
+                                        TESTED_DEPTH.set((tested.0, true));
+                                    }
+                                } else {
+                                    let _ = crate::residency::take_staging_deferred();
+                                    TESTED_DEPTH.set((tested.0, false));
+                                    readable(list, kind, view);
+                                    let depth = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                        listed.ready = (list.epoch(), tested.0, depth);
+                                    }
+                                }
+                            }
+                            // (Told once per record and recording; with
+                            // `LEONIDA_TABLED_REREAD=1` also of a slot the queue
+                            // holds again since: written after its first read.)
+                            if let Some(title) = title_first
+                                && listed.texture
+                                && (listed.tabled != Some((title + k, kind.is_some()))
+                                    || (crate::descriptor::host::tabled_reread()
+                                        && kind.is_some()
+                                        && host.texture_slot_queued(title + k)))
+                            {
+                                listed.tabled = Some((title + k, kind.is_some()));
+                                host.texture_slot_tabled_in(title + k, kind.is_some(), frame);
+                                if kind.is_some() {
+                                    host.mirror_after(list, title + k, handle);
+                                }
+                            }
+                        },
+                    ) {
+                        crate::descriptor::host::ListedOutcome::Done => continue,
+                        crate::descriptor::host::ListedOutcome::Constant(address, size) => {
+                            // The view shows no more than this, so no more is copied.
+                            let size = size.min(crate::descriptor::host::CONSTANT_MOST);
+                            let Some((buffer, buffer_gpu, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                                host.make_null_with(index, &mut self.retired);
+                                continue;
+                            };
+                            let slot = (std::ptr::from_ref(heap) as usize, index);
+                            list.defer_constants(to, address as *const u8, size as usize, slot);
+                            host.constant_at_with(index, &buffer, buffer_gpu, gpu, size, &mut self.retired);
+                            continue;
+                        }
+                        crate::descriptor::host::ListedOutcome::Fallback => {}
+                    }
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                match crate::descriptor::view_at(words[1], words[2]) {
                     Some(View::Constant(address, size)) => {
                         // The view shows no more than this, so no more is copied.
                         let size = size.min(crate::descriptor::host::CONSTANT_MOST);
@@ -4933,9 +4957,9 @@ impl State {
                         if let Some(title) = title_first
                             && crate::descriptor::host::is_texture_view(&view)
                         {
-                            host.texture_slot_tabled(title + k, kind.is_some());
+                            host.texture_slot_tabled_in(title + k, kind.is_some(), frame);
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                host.mirror_after(list, title + k, handle);
                             }
                         }
                     }
