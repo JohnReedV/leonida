@@ -2275,24 +2275,158 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GlobalBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextureBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+    resource: This,
+    subresources: [u32; 6],
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BufferBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    resource: This,
+    offset: u64,
+    size: u64,
+}
+
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(size_of::<BarrierGroup>() == size_of::<D3D12_BARRIER_GROUP>());
+    assert!(size_of::<GlobalBarrier>() == size_of::<D3D12_GLOBAL_BARRIER>());
+    assert!(size_of::<TextureBarrier>() == size_of::<D3D12_TEXTURE_BARRIER>());
+    assert!(size_of::<BufferBarrier>() == size_of::<D3D12_BUFFER_BARRIER>());
+};
+
+/// Whether an enhanced barrier call (`count`, `groups`) requires a host global
+/// UAV barrier (`LEONIDA_BARRIER_FILTER=0` disables filtering).
+///
+/// Pure texture transitions without `UNORDERED_ACCESS` (e.g., `RENDER_TARGET` /
+/// `DEPTH_STENCIL_WRITE` / `COPY_DEST` -> `SHADER_RESOURCE`, or `NO_ACCESS` /
+/// `SYNC_NONE` discards) and read-to-read buffer barriers do not need a
+/// pipeline-wide UAV drain. `groups == null` returns `true` because
+/// `list::thin` already filtered on the recording thread and replays with null.
+pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
+    const GLOBAL: u32 = 0;
+    const TEXTURE: u32 = 1;
+    const BUFFER: u32 = 2;
+    const COMMON: u32 = 0;
+    const UAV: u32 = 0x10;
+    const NO_ACCESS: u32 = 0x8000_0000;
+    // UNORDERED_ACCESS | STREAM_OUTPUT | COPY_DEST | RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+    const BUF_WRITE: u32 = UAV | 0x100 | 0x400 | 0x8000;
+    if count == 0 {
+        return false;
+    }
+    static FILTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*FILTER.get_or_init(|| std::env::var_os("LEONIDA_BARRIER_FILTER").is_none_or(|v| v != "0")) {
+        return true;
+    }
+    if groups.is_null() || count > 256 {
+        return true;
+    }
+    for i in 0..count as usize {
+        // SAFETY: the title passes `count` enhanced `D3D12_BARRIER_GROUP` entries.
+        let group = unsafe { groups.cast::<BarrierGroup>().add(i).read_unaligned() };
+        if group.count == 0 {
+            continue;
+        }
+        if group.barriers.is_null() || group.count > 4096 {
+            return true;
+        }
+        match group.kind {
+            GLOBAL => {
+                for j in 0..group.count as usize {
+                    // SAFETY: `group.barriers` holds `group.count` global barriers.
+                    let b = unsafe { group.barriers.cast::<GlobalBarrier>().add(j).read_unaligned() };
+                    if b.sync_before != 0 && b.sync_after != 0 {
+                        return true;
+                    }
+                }
+            }
+            TEXTURE => {
+                for j in 0..group.count as usize {
+                    // SAFETY: `group.barriers` holds `group.count` texture barriers.
+                    let b = unsafe { group.barriers.cast::<TextureBarrier>().add(j).read_unaligned() };
+                    if b.sync_before != 0
+                        && b.sync_after != 0
+                        && (b.access_before == COMMON
+                            || (b.access_before & UAV) != 0
+                            || (b.access_before != NO_ACCESS && (b.access_after & UAV) != 0))
+                    {
+                        return true;
+                    }
+                }
+            }
+            BUFFER => {
+                for j in 0..group.count as usize {
+                    // SAFETY: `group.barriers` holds `group.count` buffer barriers.
+                    let b = unsafe { group.barriers.cast::<BufferBarrier>().add(j).read_unaligned() };
+                    if b.sync_before != 0
+                        && b.sync_after != 0
+                        && (b.access_before == COMMON
+                            || b.access_after == COMMON
+                            || (b.access_before & BUF_WRITE) != 0
+                            || (b.access_after & BUF_WRITE) != 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 || !barrier_groups_need_uav(count, groups) {
+        return;
+    }
     // Diagnostics: counted, and left out under `LEONIDA_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 {
+    {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
+    if let Some(list) = host_list(this) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
@@ -2301,7 +2435,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = this;
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2601,5 +2735,114 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn enhanced_barrier_filter_skips_pure_texture_transitions_and_keeps_uav_and_buffer_writes() {
+        let rt_to_srv = TextureBarrier {
+            sync_before: 64,   // RENDER_TARGET
+            sync_after: 16,    // PIXEL_SHADING
+            access_before: 8,  // RENDER_TARGET
+            access_after: 128, // SHADER_RESOURCE
+            layout_before: 4,
+            layout_after: 5,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags: 0,
+        };
+        let tex_group = BarrierGroup {
+            kind: 1,
+            count: 1,
+            barriers: std::ptr::from_ref(&rt_to_srv).cast(),
+        };
+        assert!(!barrier_groups_need_uav(1, std::ptr::from_ref(&tex_group).cast()));
+
+        let uav_tex = TextureBarrier {
+            access_before: 16, // UNORDERED_ACCESS
+            ..rt_to_srv
+        };
+        let uav_tex_group = BarrierGroup {
+            kind: 1,
+            count: 1,
+            barriers: std::ptr::from_ref(&uav_tex).cast(),
+        };
+        assert!(barrier_groups_need_uav(1, std::ptr::from_ref(&uav_tex_group).cast()));
+
+        let srv_to_uav_tex = TextureBarrier {
+            access_before: 128, // SHADER_RESOURCE
+            access_after: 16,   // UNORDERED_ACCESS (WAR hazard)
+            ..rt_to_srv
+        };
+        let srv_to_uav_group = BarrierGroup {
+            kind: 1,
+            count: 1,
+            barriers: std::ptr::from_ref(&srv_to_uav_tex).cast(),
+        };
+        assert!(barrier_groups_need_uav(1, std::ptr::from_ref(&srv_to_uav_group).cast()));
+
+        let no_access_to_uav_tex = TextureBarrier {
+            access_before: 0x8000_0000, // NO_ACCESS
+            access_after: 16,           // UNORDERED_ACCESS
+            ..rt_to_srv
+        };
+        let no_access_group = BarrierGroup {
+            kind: 1,
+            count: 1,
+            barriers: std::ptr::from_ref(&no_access_to_uav_tex).cast(),
+        };
+        assert!(!barrier_groups_need_uav(1, std::ptr::from_ref(&no_access_group).cast()));
+
+        let buf_read_to_read = BufferBarrier {
+            sync_before: 128,
+            sync_after: 2048,
+            access_before: 128, // SHADER_RESOURCE
+            access_after: 512,  // INDIRECT_ARGUMENT
+            resource: std::ptr::null(),
+            offset: 0,
+            size: u64::MAX,
+        };
+        let buf_rr_group = BarrierGroup {
+            kind: 2,
+            count: 1,
+            barriers: std::ptr::from_ref(&buf_read_to_read).cast(),
+        };
+        assert!(!barrier_groups_need_uav(1, std::ptr::from_ref(&buf_rr_group).cast()));
+
+        let buf_uav = BufferBarrier {
+            access_before: 16, // UNORDERED_ACCESS
+            ..buf_read_to_read
+        };
+        let buf_uav_group = BarrierGroup {
+            kind: 2,
+            count: 1,
+            barriers: std::ptr::from_ref(&buf_uav).cast(),
+        };
+        assert!(barrier_groups_need_uav(1, std::ptr::from_ref(&buf_uav_group).cast()));
+
+        let global_none = GlobalBarrier {
+            sync_before: 0,
+            sync_after: 1,
+            access_before: 0,
+            access_after: 0,
+        };
+        let global_none_group = BarrierGroup {
+            kind: 0,
+            count: 1,
+            barriers: std::ptr::from_ref(&global_none).cast(),
+        };
+        assert!(!barrier_groups_need_uav(1, std::ptr::from_ref(&global_none_group).cast()));
+
+        let global_uav = GlobalBarrier {
+            sync_before: 128,
+            sync_after: 128,
+            access_before: 16,
+            access_after: 128,
+        };
+        let global_uav_group = BarrierGroup {
+            kind: 0,
+            count: 1,
+            barriers: std::ptr::from_ref(&global_uav).cast(),
+        };
+        assert!(barrier_groups_need_uav(1, std::ptr::from_ref(&global_uav_group).cast()));
     }
 }
