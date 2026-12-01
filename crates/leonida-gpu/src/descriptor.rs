@@ -850,12 +850,39 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
 /// `heap`, if that host heap instance (`id`) still exists.
 #[cfg(windows)]
 pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+    release_dynamic_batch(&[(heap, id, first, n)]);
+}
+
+/// Gives back every `(heap, id, first, n)` dynamic allocation in `ranges`,
+/// acquiring `SHADER_HEAPS` once and batching consecutive entries per host heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u64, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n);
+    let mut batch: Vec<(u32, u32)> = Vec::new();
+    let mut current: Option<(usize, u64, &host::HostHeap)> = None;
+    for &(heap, id, first, n) in ranges {
+        if let Some((cur_heap, cur_id, host)) = current {
+            if cur_heap == heap && cur_id == id {
+                batch.push((first, n));
+                continue;
+            }
+            host.release_batch(cur_id, &batch);
+            batch.clear();
+            current = None;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            batch.push((first, n));
+            current = Some((heap, id, host));
+        }
+    }
+    if let Some((_, cur_id, host)) = current {
+        host.release_batch(cur_id, &batch);
     }
 }
 
@@ -886,27 +913,41 @@ pub(crate) fn constant_slots(
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u64, u32)> = Vec::new();
     let mut retired = Vec::new();
     for (heap, index, gpu, size) in slots {
-        let host = match cached {
-            Some((h, host)) if h == heap => host,
-            _ => {
-                let host = heaps
-                    .iter()
-                    .any(|&(_, _, h)| h == heap)
-                    .then(|| {
-                        // SAFETY: registered heaps are live while `SHADER_HEAPS`
-                        // is held for reading (removed under its write lock on drop).
-                        unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
-                    })
-                    .flatten();
-                cached = Some((heap, host));
-                host
+        if let Some((h, host)) = cached {
+            if h == heap {
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+                continue;
             }
-        };
-        if let Some(host) = host {
-            host.constant_at_with(index, buffer, buffer_gpu, gpu, size, &mut retired);
+            if let Some(host) = host
+                && !batch.is_empty()
+            {
+                host.constant_batch_unkept(buffer, buffer_gpu, &batch, &mut retired);
+                batch.clear();
+            }
         }
+        let host = heaps
+            .iter()
+            .any(|&(_, _, h)| h == heap)
+            .then(|| {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS`
+                // is held for reading (removed under its write lock on drop).
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+            })
+            .flatten();
+        cached = Some((heap, host));
+        if host.is_some() {
+            batch.push((index, gpu, size));
+        }
+    }
+    if let Some((_, Some(host))) = cached
+        && !batch.is_empty()
+    {
+        host.constant_batch_unkept(buffer, buffer_gpu, &batch, &mut retired);
     }
     drop(heaps);
     crate::host::retire_resources(retired);
@@ -931,8 +972,12 @@ impl PinnedDynamic {
     }
 
     pub(crate) fn contains(&self, heap: usize, id: u64, first: u32, index: u32) -> bool {
-        self.heap == heap && self.id == id && self.first == first
-            && index.checked_sub(first).is_some_and(|offset| offset < self.count)
+        self.heap == heap
+            && self.id == id
+            && self.first <= first
+            && first < self.first + self.count
+            && index >= first
+            && index < self.first + self.count
     }
 }
 

@@ -8871,14 +8871,29 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        if due.is_empty() {
+            return;
+        }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
+        // Probe all spans in chunks of 32 under one journal lock per chunk,
+        // then fan out every dirty copy individually across `wide` workers so
+        // small batches of large buffers still run in parallel.
+        let mut dirty = Vec::with_capacity(due.len());
+        for slice in due.chunks(32) {
+            let skip = Self::probe_skip(slice);
+            for (k, span) in slice.iter().enumerate() {
+                if !skip[k] {
+                    dirty.push(span.clone());
+                }
             }
-        });
+        }
+        if !dirty.is_empty() {
+            crate::shadow::wide_each(dirty.len(), move |i| {
+                let (shadow, from, to) = &dirty[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -8943,37 +8958,52 @@ impl Batch {
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
     }
 
-    fn update_part(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)], many: bool, part: usize, i: usize) {
-        if many {
-            debug_assert!(part <= 32);
-            let slice = &spans[i * part..(i * part + part).min(spans.len())];
-            let mut probes = [crate::shadow::RefreshProbe::Slow; 32];
-            let mut any_ranged = false;
-            for (slot, (shadow, from, to)) in probes.iter_mut().zip(slice) {
-                let p = shadow.refresh_probe(*from, *to - *from);
-                any_ranged |= matches!(p, crate::shadow::RefreshProbe::Ranged { .. });
-                *slot = p;
-            }
-            let mut skip = [false; 32];
-            if any_ranged {
-                crate::watch::with_journal(|jv| {
-                    for (k, &p) in probes[..slice.len()].iter().enumerate() {
-                        if let crate::shadow::RefreshProbe::Ranged { from, to, since } = p
-                            && jv.unchanged_ranged(from, to, since)
-                        {
-                            skip[k] = true;
-                            #[cfg(feature = "diagnostics")]
-                            crate::shadow::Shadow::count_unchanged(from, to);
-                        }
+    fn probe_skip(slice: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> [bool; 32] {
+        debug_assert!(slice.len() <= 32);
+        let mut probes = [crate::shadow::RefreshProbe::Slow; 32];
+        let mut any_ranged = false;
+        for (slot, (shadow, from, to)) in probes.iter_mut().zip(slice) {
+            let p = shadow.refresh_probe(*from, *to - *from);
+            any_ranged |= matches!(p, crate::shadow::RefreshProbe::Ranged { .. });
+            *slot = p;
+        }
+        let mut skip = [false; 32];
+        if any_ranged {
+            crate::watch::with_journal(|jv| {
+                for (k, &p) in probes[..slice.len()].iter().enumerate() {
+                    if let crate::shadow::RefreshProbe::Ranged { from, to, since } = p
+                        && jv.unchanged_ranged(from, to, since)
+                    {
+                        skip[k] = true;
+                        #[cfg(feature = "diagnostics")]
+                        crate::shadow::Shadow::count_unchanged(from, to);
                     }
-                });
+                }
+            });
+        }
+        for (k, (shadow, from, to)) in slice.iter().enumerate() {
+            if !skip[k]
+                && (matches!(probes[k], crate::shadow::RefreshProbe::Skip)
+                    || shadow.nothing_new(*from, *to - *from))
+            {
+                skip[k] = true;
             }
+        }
+        skip
+    }
+
+    fn update_part(
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        many: bool,
+        part: usize,
+        i: usize,
+    ) {
+        if many {
+            let slice = &spans[i * part..(i * part + part).min(spans.len())];
+            let skip = Self::probe_skip(slice);
             let mut skipped = 0u64;
             for (k, (shadow, from, to)) in slice.iter().enumerate() {
-                if skip[k]
-                    || matches!(probes[k], crate::shadow::RefreshProbe::Skip)
-                    || shadow.nothing_new(*from, *to - *from)
-                {
+                if skip[k] {
                     skipped += 1;
                 } else {
                     Self::update(shadow, *from, *to);
@@ -8998,7 +9028,20 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let mut keep = [false; FEW];
+            for (chunk_idx, slice) in self.refreshes.chunks(32).enumerate() {
+                let skip = Self::probe_skip(slice);
+                let base = chunk_idx * 32;
+                for k in 0..slice.len() {
+                    keep[base + k] = !skip[k];
+                }
+            }
+            let mut idx = 0usize;
+            self.refreshes.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }

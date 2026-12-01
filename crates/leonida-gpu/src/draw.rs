@@ -545,6 +545,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Active per-list bump slab `(heap, host_id, next_slot, remaining)` carved
+    /// from `dynamic` so small tables and root slots do not take `HostHeap::next`
+    /// on every draw.
+    dynamic_slab: Option<(usize, u64, u32, u32)>,
     /// Texture classes recorded in root constants need the exact private
     /// allocations to survive any later submission of this recording.
     image_tables: Vec<crate::descriptor::PinnedDynamic>,
@@ -573,13 +577,45 @@ pub(crate) struct State {
 impl Drop for State {
     fn drop(&mut self) {
         self.flush_retired();
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
     }
 }
 
 impl State {
+    fn alloc_dynamic(
+        &mut self,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        const SLAB: u32 = 64;
+        let owner = std::ptr::from_ref(heap) as usize;
+        let id = host.id();
+        if let Some((sh, sid, next, rem)) = &mut self.dynamic_slab
+            && *sh == owner
+            && *sid == id
+            && *rem >= n
+        {
+            let first = *next;
+            *next += n;
+            *rem -= n;
+            return Some(first);
+        }
+        if n <= SLAB / 2
+            && let Some(base) = host.dynamic(SLAB)
+        {
+            self.dynamic.push((owner, id, base, SLAB));
+            self.dynamic_slab = Some((owner, id, base + n, SLAB - n));
+            return Some(base);
+        }
+        let first = host.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        self.dynamic.push((owner, id, first, n));
+        Some(first)
+    }
+
     fn flush_retired(&mut self) {
         if !self.retired.is_empty() {
             crate::host::retire_resources(std::mem::take(&mut self.retired));
@@ -610,9 +646,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&self.dynamic);
+        self.dynamic.clear();
+        self.dynamic_slab = None;
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -1668,13 +1704,25 @@ impl State {
             return true;
         }
         let position = self.dynamic.iter().position(|&(allocation_heap, allocation_id, base, count)| {
-            allocation_heap == owner && allocation_id == id && base == first
-                && index.checked_sub(base).is_some_and(|offset| offset < count)
+            allocation_heap == owner
+                && allocation_id == id
+                && base <= first
+                && first < base + count
+                && index >= first
+                && index < base + count
         });
         let Some(position) = position else {
             return false;
         };
         let (_, id, base, count) = self.dynamic.swap_remove(position);
+        if let Some((sh, sid, next, _)) = self.dynamic_slab
+            && sh == owner
+            && sid == id
+            && next > base
+            && next <= base + count
+        {
+            self.dynamic_slab = None;
+        }
         self.image_tables.push(crate::descriptor::PinnedDynamic::new(heap, id, base, count));
         true
     }
@@ -2315,13 +2363,15 @@ impl State {
             }
             Some(s)
         };
+        #[cfg(feature = "diagnostics")]
+        let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
             list.buffer_state(&s.buffer, crate::host::BUFFER_WRITE);
             if writes {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, self.pipeline);
+                crate::host::wide_write(a, len, pipeline);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -2358,13 +2408,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     let offset = s.buffer_offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
@@ -2437,13 +2483,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4821,18 +4863,13 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = self.alloc_dynamic(heap, host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

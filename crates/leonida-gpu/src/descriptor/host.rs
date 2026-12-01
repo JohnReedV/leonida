@@ -3678,20 +3678,43 @@ impl HostHeap {
     /// returned), only if `id` matches this host heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg(test)]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
-        if id != self.id {
+        self.release_batch(id, &[(first, n)]);
+    }
+
+    /// Gives back every `(first, n)` dynamic range in `ranges` belonging to
+    /// `id`, acquiring `self.next` once for the batch.
+    pub(crate) fn release_batch(&self, id: u64, ranges: &[(u32, u32)]) {
+        if id != self.id || ranges.is_empty() {
             return;
         }
-        let Some(at) = first.checked_sub(self.count) else {
+        // Clear image classes while this caller still owns the slots,
+        // outside the `next` allocation lock.
+        let mut any = false;
+        for &(first, n) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                let end = (at + n).min(self.dynamic) as usize;
+                if (at as usize) < end {
+                    self.clear_image_range(first, (end - at as usize) as u32);
+                    any = true;
+                }
+            }
+        }
+        if !any {
             return;
-        };
-        let end = (at + n).min(self.dynamic) as usize;
-        if (at as usize) < end {
-            // Clear image classes while this caller still owns the slots,
-            // outside the `next` allocation lock.
-            self.clear_image_range(first, (end - at as usize) as u32);
-            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            let given = guard.1.clear_range(at as usize, end);
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(first, n) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                let end = (at + n).min(self.dynamic) as usize;
+                if (at as usize) < end {
+                    given += guard.1.clear_range(at as usize, end);
+                }
+            }
+        }
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4220,7 +4243,7 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
         // SAFETY: a live buffer that holds the range.
         let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, None);
+        self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, true, None);
     }
 
     /// [`constant_at`] for batched callers that already resolved `buffer_gpu`
@@ -4234,9 +4257,149 @@ impl HostHeap {
         size: u32,
         retired: &mut Vec<ID3D12Resource>,
     ) {
-        self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, Some(retired));
+        self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, true, Some(retired));
     }
 
+    /// Batched CBV + raw-twin updates for pooled buffers kept alive for the
+    /// lifetime of the process (`card_steps`): constructs up to 64 CBVs and
+    /// twins in a thread-local CPU-cached staging heap and copies them into the
+    /// shader-visible heap in one `CopyDescriptors` call per chunk. Skips
+    /// redundant stride zeroing (recording already zeroed these slots) and
+    /// avoids per-slot COM `AddRef` contention across worker threads.
+    pub(crate) fn constant_batch_unkept(
+        &self,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        slots: &[(u32, u64, u32)],
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
+        const CHUNK: usize = 64;
+        if slots.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        if self.sampler || std::env::var_os("LEONIDA_VIEW_COPY").is_some_and(|v| v == "0") {
+            for &(index, gpu, size) in slots {
+                self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, false, Some(retired));
+            }
+            return;
+        }
+        thread_local! {
+            static STAGE: std::cell::OnceCell<Option<(usize, usize, ID3D12DescriptorHeap)>> =
+                const { std::cell::OnceCell::new() };
+        }
+        let stage = STAGE.with(|cell| {
+            cell.get_or_init(|| {
+                let device = &host.device;
+                // SAFETY: plain non-shader-visible staging heap creation.
+                let heap: ID3D12DescriptorHeap = unsafe {
+                    device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: (CHUNK * 2) as u32,
+                        ..Default::default()
+                    })
+                }
+                .ok()?;
+                // SAFETY: live heap and device.
+                let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+                Some((start, step, heap))
+            })
+            .as_ref()
+            .map(|&(start, step, _)| (start, step))
+        });
+        let Some((stage_start, stage_step)) = stage else {
+            for &(index, gpu, size) in slots {
+                self.constant_at_inner(index, buffer, buffer_gpu, gpu, size, false, Some(retired));
+            }
+            return;
+        };
+        let twins_len = self.twins.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        let now = crate::host::coarse_ms() as u32;
+        let mut dsts = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; CHUNK * 2];
+        let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; CHUNK * 2];
+        for chunk in slots.chunks(CHUNK) {
+            let mut n = 0usize;
+            for (k, &(index, gpu, size)) in chunk.iter().enumerate() {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                let cbv_src = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: stage_start + k * stage_step,
+                };
+                // SAFETY: valid thread-local staging slot and live buffer range.
+                unsafe { host.device.CreateConstantBufferView(Some(&desc), cbv_src) };
+                dsts[n] = self.cpu(index);
+                srcs[n] = cbv_src;
+                n += 1;
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
+                if index < twins_len && desc.SizeInBytes > 0 {
+                    let twin_src = D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: stage_start + (CHUNK + k) * stage_step,
+                    };
+                    let first = (gpu - buffer_gpu) / 4;
+                    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                FirstElement: first,
+                                NumElements: desc.SizeInBytes / 4,
+                                StructureByteStride: 0,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            },
+                        },
+                    };
+                    // SAFETY: valid thread-local staging slot and live buffer.
+                    unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_src) };
+                    dsts[n] = self.cpu(self.raw + index);
+                    srcs[n] = twin_src;
+                    n += 1;
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(now, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    self.clear_twin(index);
+                }
+                self.keep_ref(index, None, Some(retired));
+            }
+            if n == 1 {
+                // SAFETY: valid heap and thread-local staging descriptor handles.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dsts[0],
+                        srcs[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else if n > 1 {
+                // SAFETY: `dsts[..n]` and `srcs[..n]` are valid descriptor handles;
+                // passing `None` for range sizes copies one descriptor per range.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        n as u32,
+                        dsts.as_ptr(),
+                        None,
+                        n as u32,
+                        srcs.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn constant_at_inner(
         &self,
         index: u32,
@@ -4244,10 +4407,11 @@ impl HostHeap {
         buffer_gpu: u64,
         gpu: u64,
         size: u32,
+        keep_new: bool,
         retired: Option<&mut Vec<ID3D12Resource>>,
     ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("LEONIDA_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let holds = keep_new && *HOLDS.get_or_init(|| std::env::var_os("LEONIDA_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -5244,7 +5408,74 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+/// Default `R9G9B9E5_SHAREDEXP` SRV description for a relaxed-cast alias when
+/// the title passed a null SRV description (whose default would otherwise
+/// inherit the backing resource's `R32_UINT` format).
+fn default_rgb9e5_srv_desc(texture: &ID3D12Resource) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: a live resource.
+    let own = unsafe { texture.GetDesc() };
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match own.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if own.DepthOrArraySize > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                FirstArraySlice: 0,
+                ArraySize: u32::from(own.DepthOrArraySize),
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        _ if own.DepthOrArraySize > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                FirstArraySlice: 0,
+                ArraySize: u32::from(own.DepthOrArraySize),
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+        _ => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: u32::MAX,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            };
+        }
+    }
+    desc
+}
+
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable_rgb9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -5279,6 +5510,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // Relaxed format cast: `R32_UINT` (42) texture created with castable
+    // `R9G9B9E5_SHAREDEXP` (67) sampled through an `R9G9B9E5_SHAREDEXP` SRV.
+    if !unordered && castable_rgb9e5 && own == 42 && view == 67 {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -5514,7 +5750,14 @@ fn make_classified(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if copy.castable_rgb9e5 && crate::resource::view_format(resource) == Some(67) {
+                    match &mut desc {
+                        Some(d) if d.Format.0 == 0 => d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                        None => desc = Some(default_rgb9e5_srv_desc(texture)),
+                        _ => {}
+                    }
+                }
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.castable_rgb9e5) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5611,7 +5854,7 @@ fn make_classified(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
