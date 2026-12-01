@@ -452,6 +452,16 @@ extern "system" fn window_proc(
     }
 }
 
+/// When the game ends: what the F1 menu changed and has not written yet goes
+/// into the shared settings file, so the next start and the launcher see it.
+pub fn save_settings() {
+    match leonida_core::switches::save_now() {
+        Some(Ok(path)) => tracing::info!(path = %path.display(), "settings saved"),
+        Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "settings not saved"),
+        None => {}
+    }
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -459,13 +469,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    // What the F1 menu changed and has not written yet goes into the shared
-    // settings file, so the launcher sees it.
-    match leonida_core::switches::save_now() {
-        Some(Ok(path)) => tracing::info!(path = %path.display(), "settings saved"),
-        Some(Err(e)) => tracing::warn!(error = %format!("{e:#}"), "settings not saved"),
-        None => {}
-    }
+    save_settings();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(
@@ -531,6 +535,7 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
+        leonida_core::graphics::leave_out_applied(&mut command);
         if duplicated {
             command.env(RELAUNCHED_FROM, (me as usize).to_string());
         }
