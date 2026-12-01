@@ -135,6 +135,70 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Whether the memory lies in cached host RAM (`D3D12_HEAP_TYPE_CUSTOM`,
+/// `WRITE_BACK`, `MEMORY_POOL_L0`) instead of `D3D12_HEAP_TYPE_UPLOAD`
+/// (`LEONIDA_SEND_HOST_RAM=0` uses `upload_buffer`, as before).
+///
+/// On ReBAR hosts under vkd3d-proton, `D3D12_HEAP_TYPE_UPLOAD` maps to
+/// `DEVICE_LOCAL | HOST_COHERENT` BAR1 VRAM. Writing 22 MB + 300k–400k scatter
+/// pairs per frame over PCIe BAR1 stalled `leonida-submit` for 12–44 ms/frame
+/// and consumed VRAM budget; writing cached L0 host RAM takes < 1 ms on the CPU
+/// while GPU `CopyBufferRegion` pulls the bytes via hardware burst DMA.
+fn host_ram() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_HOST_RAM").is_none_or(|v| v != "0"))
+}
+
+fn host_ram_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_CUSTOM,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: plain creation and persistent CPU mapping of a read-only L0 buffer.
+    let made = unsafe {
+        host.device
+            .CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                resident(&host.device, b)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match made {
+        Ok(()) => {
+            MADE[0].fetch_add(1, Ordering::Relaxed);
+            MADE[1].fetch_add(size, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if let Some(b) = &buffer {
+                crate::book::made(b, || "a host-RAM send buffer".into());
+            }
+            Some((buffer?, data.cast()))
+        }
+        Err(_) => None,
+    }
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,7 +210,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let mapped = if on_card() {
+        host.mapped_card_buffer(size, false)
+    } else if host_ram() {
+        host_ram_buffer(host, size)
+    } else {
+        None
+    };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
