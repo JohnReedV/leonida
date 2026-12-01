@@ -63,6 +63,9 @@ const KEYED: &[&str] = &[
     "LEONIDA_THREAD_TICKET",
     "LEONIDA_LDS_LOOP_ATOMICS",
     "LEONIDA_LDS_BOUNDS",
+    "LEONIDA_LDS_BOUNDS_EXEMPT",
+    // loops of fixed count past the stage's loop cap (`emit/trips.rs`)
+    "LEONIDA_FIXED_TRIPS",
     // the AMD compiler workarounds (`leonida-shader`'s `emit/amd.rs`)
     "LEONIDA_ANNOTATE_LOCAL",
     "LEONIDA_SIZE_HANDLE",
@@ -118,6 +121,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"LEONIDA_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // So is whether node tests miss every node (`LEONIDA_BVH_MISS=1`, never
+        // with `LEONIDA_BVH_BUILDER=1`): what the shader crate decided from
+        // both, not the variable, and only while it is on.
+        if leonida_shader::emit::bvh_miss() {
+            tracing::info!(
+                "LEONIDA_BVH_MISS=1: ray-tracing node tests miss every node and read none"
+            );
+            bytes.extend_from_slice(b"LEONIDA_BVH_MISS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&leonida_shader::emit::shader_opt().to_le_bytes());
         bytes
@@ -150,7 +163,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
+    // (The container's shader hash as the log prints it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        leonida_shader::emit::with_program(&hash[..16], || leonida_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
@@ -532,6 +550,20 @@ mod tests {
             "LEONIDA_NAN_GUARD",
             "LEONIDA_PS_HALVES",
         ] {
+            assert!(KEYED.contains(&name), "{name}");
+        }
+    }
+
+    /// A translation made with fixed-count loops run in full is never served to a run without.
+    #[test]
+    fn fixed_trip_loops_are_part_of_the_key() {
+        assert!(KEYED.contains(&"LEONIDA_FIXED_TRIPS"));
+    }
+
+    /// A program kept to its header's shared memory is never served to a run that lists it.
+    #[test]
+    fn the_lds_bounds_switches_are_part_of_the_key() {
+        for name in ["LEONIDA_LDS_BOUNDS", "LEONIDA_LDS_BOUNDS_EXEMPT"] {
             assert!(KEYED.contains(&name), "{name}");
         }
     }

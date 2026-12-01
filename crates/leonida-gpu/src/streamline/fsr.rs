@@ -884,6 +884,8 @@ mod tests {
         super::super::Facts {
             adapter: "NVIDIA GeForce RTX 3080".into(),
             no_dlss: if dlss { None } else { Some(super::super::NoDlss::Card) },
+            dlss_asked: true,
+            no_line: false,
             files_missing: false,
             dlss_fg_asked: true,
             dlss_fg_supported,
@@ -950,6 +952,43 @@ mod tests {
         let mut quiet = facts(true, true, true, false);
         (quiet.dlss_fg_asked, quiet.fsr_asked) = (false, false);
         assert!(notice_of(&quiet, false, false).is_empty());
+    }
+
+    /// Why frame generation asked for at the start does not run, for the F1 menu.
+    #[test]
+    fn the_menu_learns_why_frame_generation_is_idle() {
+        use super::super::{FramegenIdle::*, idle_of};
+        // DLSS's or FSR 3's will run once the game draws frames: nothing against it.
+        assert_eq!(idle_of(&facts(true, true, false, false)), None);
+        assert_eq!(idle_of(&facts(true, false, true, false)), None);
+        let mut no_dlss = facts(false, false, false, false);
+        no_dlss.dlss_asked = false;
+        assert_eq!(idle_of(&no_dlss), Some(NeedsDlss));
+        let mut missing = facts(false, false, false, false);
+        (missing.files_missing, missing.no_dlss) = (true, Some(super::super::NoDlss::FilesMissing));
+        assert_eq!(idle_of(&missing), Some(DlssFilesMissing));
+        let mut no_line = facts(true, false, false, false);
+        (no_line.no_line, no_line.adapter) = (true, "NVIDIA GeForce RTX 4070".into());
+        assert_eq!(idle_of(&no_line), Some(NoLine));
+        let mut not_card = facts(true, false, false, false);
+        not_card.fsr_asked = false;
+        assert_eq!(idle_of(&not_card), Some(NotThisCard), "an RTX 3080");
+        let mut refused = facts(true, false, false, false);
+        refused.adapter = "NVIDIA GeForce RTX 4080".into();
+        assert_eq!(idle_of(&refused), Some(Refused));
+        // Both asked: on an RTX 3080 FSR 3 would run, so its reason is the one to fix.
+        assert_eq!(idle_of(&facts(true, false, false, false)), Some(FsrFilesMissing));
+        assert_eq!(idle_of(&facts(false, false, false, false)), Some(NoDlssUpscaling));
+        let mut no_line_fsr = facts(true, false, false, false);
+        no_line_fsr.no_line = true;
+        assert_eq!(idle_of(&no_line_fsr), Some(FsrFilesMissing));
+        // FSR 3 alone.
+        let mut fsr = facts(false, false, false, false);
+        fsr.dlss_fg_asked = false;
+        assert_eq!(idle_of(&fsr), Some(NoDlssUpscaling));
+        let mut fsr_files = facts(true, false, false, false);
+        fsr_files.dlss_fg_asked = false;
+        assert_eq!(idle_of(&fsr_files), Some(FsrFilesMissing));
     }
 
     #[test]

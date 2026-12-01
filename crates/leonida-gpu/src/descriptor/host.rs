@@ -255,9 +255,12 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
-    /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
-    /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
-    /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
+    /// Dynamic slots past `count`: in view heaps [`DYNAMIC`] or more, as
+    /// [`dynamic_slots`] gives them (up to twice as many on a capped host
+    /// heap when `LEONIDA_DYNAMIC_SLOTS` asks, up to four times elsewhere),
+    /// none in sampler heaps. (Upstream falls back to 2^16 on a capped host
+    /// heap; ours keeps at least 2^18 there: 2^16 and 2^17 both ran out in
+    /// this title.)
     dynamic: u32,
     sampler: bool,
     /// Where the raw twins of the title's slots start
@@ -2107,24 +2110,49 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The most dynamic slots `LEONIDA_DYNAMIC_SLOTS` takes from a host heap
+/// capped at [`PORTABLE_VIEWS`]: 524,288, half of it, leaving 475,711 title
+/// slots in place (upstream VIctory-NVIDIA a6f6279b). The title asks for
+/// 1,245,184 views there (VIctory-NVIDIA a9632bc8), so each of these is one
+/// title slot fewer kept in place; a table past those is made afresh in
+/// these slots like any other.
+const PORTABLE_DYNAMIC_MOST: u32 = DYNAMIC << 1;
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `LEONIDA_DYNAMIC_SLOTS`
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
+///
+/// On a host that caps view heaps at [`PORTABLE_VIEWS`] (NVIDIA; the null
+/// slot is 999,999) `LEONIDA_DYNAMIC_SLOTS` sets how many, from [`DYNAMIC`]
+/// to [`PORTABLE_DYNAMIC_MOST`]; unset, [`DYNAMIC`]. Off by default because
+/// it trades title slots for dynamic ones on one vendor, and the figures for
+/// the title's highest slot disagree (about 720,000 above, none past 475,711
+/// on VIctory-NVIDIA's walk; docs/notes/2026-11-30-capped-dynamic-slots.md).
+/// The opt-in nvidia-dynamic-slots profile sets VIctory-NVIDIA's 393,216
+/// (d7c2d8a7: no draw dropped where 2^18 dropped up to 1,900 in five
+/// seconds as an area streamed in).
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("LEONIDA_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
+    dynamic_slots_for(count, null, asked)
+}
+
+/// [`dynamic_slots`] with `LEONIDA_DYNAMIC_SLOTS` given as `asked`.
+fn dynamic_slots_for(count: u32, null: u32, asked: Option<u32>) -> u32 {
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return match asked {
+            Some(asked) if null != 0 => asked.clamp(DYNAMIC, PORTABLE_DYNAMIC_MOST),
+            _ => DYNAMIC,
+        };
     }
-    null.saturating_sub(count).min(most).max(DYNAMIC)
+    null.saturating_sub(count).min(asked.unwrap_or(DYNAMIC << 2)).max(DYNAMIC)
 }
 
 impl HostHeap {
@@ -2179,8 +2207,14 @@ impl HostHeap {
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                let fitted = null - extra;
+                tracing::warn!(
+                    count,
+                    fitted,
+                    dynamic = extra,
+                    "host view heap capped at {size}; views past it read a null slot"
+                );
+                fitted
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -7815,6 +7849,32 @@ mod tests {
         let mut plain = TextureQueue::default();
         plain.written(40, 1, 0, false);
         assert!(plain.take_out(40));
+    }
+
+    #[test]
+    fn dynamic_slots_on_a_capped_host_follow_the_switch() {
+        let capped = PORTABLE_VIEWS - 1;
+        // Unset: 2^18 whatever the title's count.
+        assert_eq!(dynamic_slots_for(1_245_184, capped, None), DYNAMIC);
+        assert_eq!(dynamic_slots_for(4, capped, None), DYNAMIC);
+        // Set: taken as asked between 2^18 and half the heap.
+        assert_eq!(dynamic_slots_for(1_245_184, capped, Some(393_216)), 393_216);
+        assert_eq!(dynamic_slots_for(1_245_184, capped, Some(524_288)), 524_288);
+        assert_eq!(dynamic_slots_for(1_245_184, capped, Some(900_000)), PORTABLE_DYNAMIC_MOST);
+        assert_eq!(dynamic_slots_for(1_245_184, capped, Some(1_000)), DYNAMIC);
+        assert!(capped - PORTABLE_DYNAMIC_MOST >= 475_711);
+    }
+
+    #[test]
+    fn dynamic_slots_elsewhere_are_unchanged() {
+        let uncapped = UNCAPPED_VIEWS - 1;
+        assert_eq!(dynamic_slots_for(1_245_184, uncapped, None), uncapped - 1_245_184);
+        assert_eq!(dynamic_slots_for(1_000_000, uncapped, None), DYNAMIC << 2);
+        assert_eq!(dynamic_slots_for(1_245_184, uncapped, Some(393_216)), 393_216);
+        assert_eq!(dynamic_slots_for(2_000_000, uncapped, None), DYNAMIC);
+        // No null slot: the heap is made to the title's count plus 2^18.
+        assert_eq!(dynamic_slots_for(4, 0, None), DYNAMIC);
+        assert_eq!(dynamic_slots_for(4, 0, Some(393_216)), DYNAMIC);
     }
 
     #[test]

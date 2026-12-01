@@ -301,6 +301,15 @@ Proton 11.0, it restored creation of six refused compute
 pipelines; it does not establish correct gameplay or a frame-rate improvement. See the
 [validation details](docs/fork-notes.md#r-7-large-code-literal-tables-on-nvidia-2026-11-26).
 
+If plants or wet ground outdoors turn magenta or purple (seen on NVIDIA), try the opt-in
+`bvh-miss` profile: add `bvh-miss` to your `profiles` line the same way, then launch normally.
+The first start after that translates the shaders again, so it stutters for a while. Remove
+`bvh-miss` to turn it off. It loses some light bounced off nearby surfaces, so a few dim rooms
+can look a little darker. It turns itself off when `LEONIDA_BVH_BUILDER=1` is set, even though
+that switch alone does not light anything yet, so the magenta can come back with it.
+It has not been measured on this project yet. See the
+[note](docs/notes/2026-11-30-bvh-miss.md).
+
 The `proton` preset already includes the pipeline-wait workaround. To select it alone, add
 `proton-pipeline-wait` to your existing
 `profiles` list and launch normally. It limits repeated waits for one unfinished pipeline to
@@ -516,10 +525,15 @@ MOUSE SENSITIVITY and INVERT MOUSE Y are in the same tab. From trustno1-coder/VI
 on screen, the performance panel, a frame-rate cap), Frame generation (its amount), Picture (the
 DLSS model and sharpness, while DLSS runs) and Controls (the GTA V keys, mouse speed, invert Y,
 mouse capture). Turning DLSS on and its mode need a restart and are in the launcher.
+A row that would change nothing is grey: the frame generation amount when frame generation was not
+turned on in the launcher, and the DLSS rows while DLSS is off. The menu then says to turn it on in
+the launcher and start again, or why frame generation is waiting (DLSS off, missing files, a card
+without it).
 `Q` / `E` change tab, the arrows or `W` / `S` move, the arrows or `A` / `D` change a value, `Enter` or a click moves
 it on, `Esc` or `F1` closes. While it is open the game gets no keyboard or mouse. A change applies at once and is
-saved to `%LOCALAPPDATA%\leonida\settings\switches.json`, which the next start reads (a variable you set by hand
-still wins). Settings that need a restart are in the Leonida launcher. `F3` shows a performance panel
+saved to `%LOCALAPPDATA%\leonida\settings\switches.json`, which the next start reads, also when the game
+restarts itself or is closed with Ctrl+C. A variable you set by hand still wins, and so does a value the launcher
+sends at start: that row's help in `F1` says so. Settings that need a restart are in the Leonida launcher. `F3` shows a performance panel
 (`LEONIDA_PANEL=1` from the start). `LEONIDA_MENU=0` leaves `F1` and `F3` to the game;
 `LEONIDA_SAVED_SETTINGS=0` ignores the saved file. Details: `docs/notes/2026-11-27-frame-generation.md`.
 
