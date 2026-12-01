@@ -138,6 +138,41 @@ impl Plan {
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).context("serializing graphics settings")
     }
+
+    /// The settings a start puts into its own environment: all but those
+    /// set there by hand, which have their value already.
+    pub fn to_apply(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.settings
+            .iter()
+            .filter(|(name, _)| self.sources.get(*name).is_none_or(|s| s != "environment"))
+    }
+}
+
+/// What [`note_applied`] noted.
+static APPLIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes the variables this start put into its environment from `plan`
+/// ([`Plan::to_apply`]). A process it starts again (the title relaunching
+/// itself) must not inherit them: it would take them for variables set by
+/// hand, which beat the settings file, and keep this start's values over what
+/// the F1 menu saved since.
+pub fn note_applied(plan: &Plan) {
+    let mut applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+    applied.extend(plan.to_apply().map(|(name, _)| name.clone()));
+}
+
+/// The variables [`note_applied`] noted.
+pub fn applied() -> Vec<String> {
+    APPLIED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Leaves what [`note_applied`] noted out of the environment `command` passes
+/// on: the process it starts works its plan out again, reading what the F1
+/// menu saved since.
+pub fn leave_out_applied(command: &mut std::process::Command) {
+    for name in applied() {
+        command.env_remove(name);
+    }
 }
 
 /// Runtime switches profiles may supply. Paths, selection and early initialization
@@ -663,6 +698,47 @@ mod tests {
         let off = env(&[("LEONIDA_GRAPHICS_OFF", "1")]);
         let plan = resolve_with_saved(&settings, gpu(), &off, &saved, Some(&local)).unwrap();
         assert!(!plan.settings.contains_key("LEONIDA_DLSS"));
+    }
+
+    #[test]
+    fn a_relaunch_reads_what_the_menu_saved_since_the_start() {
+        let settings = GraphicsSettings::default();
+        let by_hand = env(&[("LEONIDA_KBM_GTA", "1")]);
+        let at_start = env(&[("LEONIDA_MOUSE_SENS", "1.5")]);
+        let plan = resolve_with_saved(&settings, gpu(), &by_hand, &at_start, None).unwrap();
+        // The start's environment once the plan is applied.
+        let mut started = by_hand.clone();
+        started.extend(plan.to_apply().map(|(k, v)| (k.clone(), v.clone())));
+        assert!(
+            plan.to_apply().all(|(k, _)| k != "LEONIDA_KBM_GTA"),
+            "set by hand"
+        );
+        assert_eq!(started["LEONIDA_MOUSE_SENS"], "1.5");
+        note_applied(&plan);
+        // The F1 menu saves another sensitivity, then the title relaunches.
+        let saved = env(&[("LEONIDA_MOUSE_SENS", "2")]);
+        // Inherited whole, the start's value would pass for one set by hand.
+        let stale = resolve_with_saved(&settings, gpu(), &started, &saved, None).unwrap();
+        assert_eq!(stale.settings["LEONIDA_MOUSE_SENS"], "1.5");
+        // The relaunch's command, as `lifecycle::relaunch` builds it: without
+        // what the start applied, the file's newer value wins and what was set
+        // by hand stays.
+        let mut command = std::process::Command::new("leonida");
+        leave_out_applied(&mut command);
+        let mut relaunched = started.clone();
+        for (name, value) in command.get_envs() {
+            let name = name.to_string_lossy().into_owned();
+            match value {
+                Some(value) => relaunched.insert(name, value.to_string_lossy().into_owned()),
+                None => relaunched.remove(&name),
+            };
+        }
+        assert!(!relaunched.contains_key("LEONIDA_MOUSE_SENS"));
+        let plan = resolve_with_saved(&settings, gpu(), &relaunched, &saved, None).unwrap();
+        assert_eq!(plan.settings["LEONIDA_MOUSE_SENS"], "2");
+        assert_eq!(plan.sources["LEONIDA_MOUSE_SENS"], "settings");
+        assert_eq!(plan.sources["LEONIDA_KBM_GTA"], "environment");
+        assert_eq!(plan.sources["LEONIDA_ASYNC_SUBMIT"], "profile:base");
     }
 
     #[test]

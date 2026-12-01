@@ -1384,7 +1384,7 @@ thread_local! {
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
-const HOST_LDS_DWORDS: u32 = 8192;
+pub(super) const HOST_LDS_DWORDS: u32 = 8192;
 
 /// Runs `f` with the two host waves of each console wave meeting on their own
 /// ([`Lower::meet`]) in console wave64 programs on 32-lane hosts whose thread group holds
@@ -1844,7 +1844,8 @@ impl<'a> Lower<'a> {
         };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            let exempt = super::lds_exempt::lds_bounds_exempt();
+            s.lds_dwords = super::lds_exempt::title_lds(cs.lds_bytes() / 4, exempt);
             s.title_lds_dwords = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -2741,7 +2742,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("LEONIDA_WAVE_WHY").is_some() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
-                StageIo::Cs(cs) => cs.lds_bytes() / 4,
+                StageIo::Cs(_) => self.s.title_lds_dwords,
                 _ => 0,
             };
             eprintln!(
@@ -6758,9 +6759,17 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
-                let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let shift = u32::from(name.as_bytes()[6] - b'0');
+                let (up, down) = (self.s.m.i32(shift), self.s.m.i32(32 - shift));
+                let t = self.s.m.bin(c, Bin::Shl, a, up);
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC is the carry out of the whole sum, for an s_addc_u32: bits the
+                // shift loses, or the addition wraps.
+                let lost = self.s.m.bin(c, Bin::LShr, a, down);
+                let zero = self.s.m.i32(0);
+                let lost = self.s.m.cmp(c, pred::NE, lost, zero);
+                let wraps = self.s.m.cmp(c, pred::IULT, r, t);
+                (r, Some(self.s.m.bin(c, Bin::Or, lost, wraps)))
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);

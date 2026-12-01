@@ -242,6 +242,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // The title's own quit, which the window's close does not see.
+    #[cfg(windows)]
+    super::lifecycle::save_settings();
     host::exit(code)
 }
 
