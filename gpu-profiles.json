@@ -194,6 +194,13 @@
       }
     },
     {
+      "name": "fixed-trips",
+      "opt_in": true,
+      "match": {},
+      "measured": "Not measured on Leonida: no game run on any card yet, only translation tests. A loop whose trip count the shader fixes (a counter from a constant to a constant) runs that count, up to 65,536, instead of being cut at the stage's cap (128 a pixel); a loop nested with another loop keeps the cap. It exists for the pixel loops that fill the environment BRDF table, 256 and 512 iterations, cut at 128, which leaves indirect light darker than on the console. Opt-in because raising the cap might lose the device: higher caps for every loop lost the card before. Translates every shader again. Ported from VIctory-NVIDIA 1d536280 and 04ad9975. See docs/notes/2026-11-30-fixed-trip-loops.md.",
+      "env": { "LEONIDA_FIXED_TRIPS": "1" }
+    },
+    {
       "name": "amd",
       "opt_in": true,
       "match": { "vendor": "amd" },
