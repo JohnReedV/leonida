@@ -7,7 +7,7 @@
 //! float atomics `ds_min_f32`/`ds_max_f32`.
 
 use super::host::{Dispatch, Host, Root, View};
-use super::{HostShader, lower, validator};
+use super::{HostShader, lds_exempt, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -1746,6 +1746,37 @@ fn ds_min_max_f32_are_atomic_across_waves() {
                 );
             },
         );
+    }
+}
+
+#[test]
+fn a_program_lds_bounds_exempt_names_keeps_lds_past_its_header() {
+    // 64 threads, 512 bytes of LDS in the header: LDS[v2 + byte] = v1, a barrier, v0 = that
+    // dword (v2 is 0 but an input, so the access is not folded away). Held to the header, the
+    // write is left out and the read gives 0; a program `LEONIDA_LDS_BOUNDS_EXEMPT` names (a
+    // made-up hash here) reads back what it wrote up to its last dword (byte 31,740), and is
+    // still bounded past it, where the translation's dwords lie.
+    const NOT_NAMED: &str = "fedcba9876543210";
+    const NAMED: &str = "0123456789abcdef";
+    let last = 4 * (lower::HOST_LDS_DWORDS - lds_exempt::OWN_LDS_DWORDS - 1);
+    let cases = [
+        (NOT_NAMED, 2048, 0),
+        (NOT_NAMED, last, 0),
+        (NAMED, 2048, 0x1234_5678),
+        (NAMED, last, 0x1234_5678),
+        (NAMED, last + 4, 0),
+    ];
+    for (program, byte, want) in cases {
+        let at = |[w0, w1]: [u32; 2]| [w0 | byte, w1];
+        let mut body = at(ds(DS_WRITE_B32, 0, 2, 1)).to_vec();
+        body.push(S_BARRIER);
+        body.extend(at(ds(DS_READ_B32, 0, 2, 0)));
+        lds_exempt::TEST_LDS_EXEMPT.set(Some(vec![NAMED.to_owned()]));
+        let shader = lds_exempt::with_program(program, || build_cs(&body, 64, 512));
+        lds_exempt::TEST_LDS_EXEMPT.set(None);
+        run_cases(&shader, &[[0x1234_5678, 0, 0, 0]], |backend, _, _, got| {
+            assert_eq!(got, want, "{backend}: program {program}, byte {byte}");
+        });
     }
 }
 

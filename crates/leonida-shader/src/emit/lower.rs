@@ -1384,7 +1384,7 @@ thread_local! {
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
-const HOST_LDS_DWORDS: u32 = 8192;
+pub(super) const HOST_LDS_DWORDS: u32 = 8192;
 
 /// Runs `f` with the two host waves of each console wave meeting on their own
 /// ([`Lower::meet`]) in console wave64 programs on 32-lane hosts whose thread group holds
@@ -1844,7 +1844,8 @@ impl<'a> Lower<'a> {
         };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            let exempt = super::lds_exempt::lds_bounds_exempt();
+            s.lds_dwords = super::lds_exempt::title_lds(cs.lds_bytes() / 4, exempt);
             s.title_lds_dwords = s.lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
@@ -2741,7 +2742,7 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords > HOST_LDS_DWORDS && std::env::var_os("LEONIDA_WAVE_WHY").is_some() {
             // (the program's own LDS, then what the translation adds past it)
             let own = match &self.x.native.io {
-                StageIo::Cs(cs) => cs.lds_bytes() / 4,
+                StageIo::Cs(_) => self.s.title_lds_dwords,
                 _ => 0,
             };
             eprintln!(
