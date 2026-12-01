@@ -897,6 +897,7 @@ fn create() -> anyhow::Result<Host> {
         // run drew a white-painted material black with the pipelines `leonida
         // warm` had compiled (launcher run rel4, 2026-11-27).
         crate::pipeline::samplers::prime(&device);
+        crate::pipeline::host::prime_roots(&device);
         // `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.

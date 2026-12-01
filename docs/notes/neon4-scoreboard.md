@@ -28,6 +28,11 @@
 | 21:01 | `n4-c1-2` | `d181aa0` | `6d47517` | `proton`, `WINEFSYNC=1` | 8.36 (119.6 ms/f) | 7.20 (138.9 ms/f) | kept | `exit=0`, `fw=1232`; L0 cached `send::Memory`: `send::take` **1.65 ms**, VRAM **20.7 GB**, card 94% busy; Opening +116% / Room +28% (worst-of-2) |
 | 21:19 | `n4-c2-1` | c2 | `d181aa0` | `proton`, `WINEFSYNC=1` | 8.65 (115.6 ms/f) | 8.17 (122.3 ms/f) | kept | `exit=0`, `fw=1199`; merged sync list + barrier filter (689–705 -> 634/f) + drop post-clamp UAV (-161/f); `thin` 615 -> **390 ms**, Room +26.5% worst-of-2; `frame-2199.png` verified clean |
 | 21:23 | `n4-c2-2` | c2 | `d181aa0` | `proton`, `WINEFSYNC=1` | 3.99 (250.4 ms/f) | 8.38 (119.4 ms/f) | kept (best Room) | `exit=0`, `fw=1211`; Room **8.38 FPS** (peak 8.92); `thin` **397 ms**, prep **82.7 ms**; Opening dip 100% cold-cache pipeline compile collision (`500.8 ms waiting for pipelines` at +57s) |
+| 21:36 | `n4-c3-1` | c3 (reverted) | `85a263e` | `proton`, `WINEFSYNC=1` | 4.51 (221.7 ms/f) | 7.35 (136.1 ms/f) | reverted | `slow_limit` 4 -> 12/16 pipeline workers; cold-cache compile time 82–105 s -> 169.2 s, Room regressed vs 8.17 |
+| 21:41 | `n4-prof-c2-gpu` | `85a263e` | `85a263e` | `proton`, `WINEFSYNC=1`, `LEONIDA_GPU_TIMING=1` | 9.77 (102.3 ms/f) | 4.33 (230.8 ms/f) | profile | GPU timing profile of c2; sum of 9,056 title GPU commands 79.6–94.1 ms/f (top single dispatch `02384a60fda6f2d0` 14.2 ms/f) |
+| 21:48 | `n4-probe-nodh` | `85a263e` | `85a263e` | `proton`, `WINEFSYNC=1`, probe | 3.96 | 5.98 | probe (worse) | Env probe on c2 binary |
+| 21:53 | `n4-probe-cardall` | `85a263e` | `85a263e` | `proton`, `WINEFSYNC=1`, `LEONIDA_CARD_ALL=1` | 3.73 | 4.73 | probe (worse) | VRAM went over budget |
+| 22:07 | `n4-c4-1` | c4 (reverted) | `85a263e` | `proton`, `WINEFSYNC=1` | 3.86 (259.2 ms/f) | 8.12 (123.1 ms/f) | reverted | Scoped native enhanced barriers + indirect UAV dedup; `exit=0`; no gain vs c2 worse-of-two (3.99 / 8.17) |
 
 ## Reference Historical Runs (from `docs/notes/neon2-scoreboard.md`, not same-boot comparable)
 
@@ -36,4 +41,6 @@
 
 ## Tried and Failed
 
-*(None yet on `n4-`; see `docs/notes/neon2-scoreboard.md` and prompt for prior excluded experiments.)*
+- **Change #3 (`n4-c3-1`, reverted)**: Raised `slow_limit` from 4 to 12 of 16 pipeline workers (`pipeline/make.rs`). Opening 4.51 / Room 7.35 FPS; regressed Room vs 8.17 and increased cold-cache compile time from 82–105 s to 169.2 s with 500 ms/f pipeline waits spilling into early Room.
+- **Change #4 (`n4-c4-1`, reverted)**: Scoped native enhanced barriers + indirect UAV dedup across `list.rs`, `list/thin.rs`, `indirect.rs`, `indirect/batch.rs`, `host.rs`, `copystat.rs`, `draw.rs`. Opening 3.86 / Room 8.12 FPS (`exit=0`); no gain vs Change #2 worse-of-two (3.99 / 8.17).
+- **Env probes on `85a263e`**: `n4-probe-nodh` (Opening 3.96 / Room 5.98) and `n4-probe-cardall` (`LEONIDA_CARD_ALL=1`, Opening 3.73 / Room 4.73, VRAM over budget). Both worse.

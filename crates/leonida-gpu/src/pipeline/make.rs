@@ -331,6 +331,7 @@ fn ready_as(p: &Arc<Pending>, compute_waits: bool) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        REQUESTED_COUNT.fetch_add(1, Ordering::Relaxed);
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
@@ -641,10 +642,34 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
+/// Pipelines requested by draws/dispatches so far. While the title is still on
+/// the static loading screen (fewer than [`LOADING_REQUESTS`] distinct
+/// pipelines requested), all workers may drain `Queue::slow` once `early` is
+/// empty; as soon as world rendering begins, `slow` drops back to a quarter of
+/// workers so requested pipelines are never starved behind slow early compiles.
+const LOADING_REQUESTS: u64 = 64;
+static REQUESTED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn slow_limit_now() -> usize {
+    slow_limit_for(
+        slow_limit(),
+        worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())),
+        REQUESTED_COUNT.load(Ordering::Relaxed),
+    )
+}
+
+fn slow_limit_for(active_limit: usize, workers: usize, requested: u64) -> usize {
+    if active_limit == usize::MAX || requested < LOADING_REQUESTS {
+        workers.max(active_limit)
+    } else {
+        active_limit
+    }
+}
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(screens_only, slow_limit_now()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -972,5 +997,13 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn loading_uses_all_workers_for_slow_queue_then_throttles_in_world() {
+        assert_eq!(slow_limit_for(4, 16, 0), 16);
+        assert_eq!(slow_limit_for(4, 16, LOADING_REQUESTS - 1), 16);
+        assert_eq!(slow_limit_for(4, 16, LOADING_REQUESTS), 4);
+        assert_eq!(slow_limit_for(usize::MAX, 16, LOADING_REQUESTS), usize::MAX);
     }
 }

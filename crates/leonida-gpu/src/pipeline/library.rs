@@ -795,12 +795,18 @@ pub(crate) fn slow(key: &str) -> bool {
 }
 
 /// The title pipeline with `key` took `ms` to make.
+/// Fast warm loads clear stale entries recorded during an earlier cold run so
+/// warm runs do not stay throttled to `slow_limit` workers.
 pub(crate) fn note_time(key: &str, ms: u64) {
+    let mut slow = slow_ones();
+    let map = slow.get_or_insert_default();
     if ms < SLOW_MS {
+        if map.remove(key).is_some() {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
         return;
     }
-    let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    let known = map.entry(key.to_owned()).or_insert(0);
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
@@ -1024,5 +1030,14 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn fast_warm_build_clears_stale_slow_pipeline_entry() {
+        let key = "test-slow-decay-key";
+        note_time(key, SLOW_MS + 500);
+        assert!(slow(key));
+        note_time(key, 12);
+        assert!(!slow(key));
     }
 }

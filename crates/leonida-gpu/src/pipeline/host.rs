@@ -1123,12 +1123,96 @@ mod image_root_tests {
 
 }
 
+struct CachedRoot(ID3D12RootSignature);
+
+// SAFETY: D3D12 root signatures are immutable and free-threaded.
+unsafe impl Send for CachedRoot {}
+// SAFETY: as above.
+unsafe impl Sync for CachedRoot {}
+
+const STATIC_ROOTS_FILE: &str = "static-roots.bin";
+
+static ROOT_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, Vec<u8>), CachedRoot>>> =
+    std::sync::OnceLock::new();
+static PRIMED_DEVICE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn root_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, Vec<u8>), CachedRoot>> {
+    ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_root_blobs(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut blobs = Vec::new();
+    while bytes.len() >= 4 {
+        let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        bytes = &bytes[4..];
+        if len == 0 || len > bytes.len() {
+            break;
+        }
+        blobs.push(bytes[..len].to_vec());
+        bytes = &bytes[len..];
+    }
+    blobs
+}
+
+fn append_root_blob(path: &std::path::Path, blob: &[u8]) {
+    use std::io::Write;
+    let Ok(len) = u32::try_from(blob.len()) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(&len.to_le_bytes()).and_then(|()| file.write_all(blob));
+    }
+}
+
+/// Creates cached static-sampler root signatures in the exact order recorded on
+/// disk, before any pipeline worker starts. On Vulkan/vkd3d-proton, each
+/// `CreateRootSignature` with static samplers allocates sampler table slots in
+/// creation order; priming them in one deterministic order keeps Vulkan/driver
+/// pipeline caches (e.g. NVIDIA GLCache) hitting across runs instead of
+/// recompiling static-sampler shaders when 16 worker threads race.
+pub(crate) fn prime_roots(device: &ID3D12Device) {
+    use windows::core::Interface;
+    if std::env::var_os("LEONIDA_SAMPLER_ORDER").is_some_and(|v| v == "0") {
+        return;
+    }
+    let dev = device.as_raw() as usize;
+    PRIMED_DEVICE.store(dev, std::sync::atomic::Ordering::Relaxed);
+    let Some(path) = super::library::folder().map(|d| d.join(STATIC_ROOTS_FILE)) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read(&path) else {
+        return;
+    };
+    let blobs = parse_root_blobs(&raw);
+    let mut map = root_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut primed = 0usize;
+    for blob in blobs {
+        let key = (dev, blob);
+        if map.contains_key(&key) {
+            continue;
+        }
+        // SAFETY: `key.1` is a serialized root signature blob previously accepted by this device.
+        if let Ok(root) = unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &key.1) } {
+            map.insert(key, CachedRoot(root));
+            primed += 1;
+        }
+    }
+    if primed > 0 {
+        tracing::info!(roots = primed, "static-sampler root signatures primed in cache order");
+    }
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use windows::core::Interface;
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1150,7 +1234,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1164,10 +1248,24 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+    };
+    let dev = device.as_raw() as usize;
+    let key = (dev, bytes.clone());
+    let mut map = root_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = map.get(&key) {
+        return Ok((cached.0.clone(), bytes));
     }
+    // SAFETY: `bytes` is a valid serialized root signature blob for `device`.
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &bytes)? };
+    if !samplers.is_empty()
+        && dev == PRIMED_DEVICE.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(path) = super::library::folder().map(|d| d.join(STATIC_ROOTS_FILE))
+    {
+        append_root_blob(&path, &bytes);
+    }
+    map.insert(key, CachedRoot(root.clone()));
+    Ok((root, bytes))
 }
 
 #[cfg(test)]
@@ -1643,6 +1741,20 @@ mod tests {
             element(DXGI_FORMAT_R32G32B32A32_FLOAT, u32::MAX - 8),
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
-        let _ = offsets(&inputs);
+        assert_eq!(offsets(&inputs).len(), 2);
+    }
+
+    #[test]
+    fn root_blob_log_roundtrips_and_ignores_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATIC_ROOTS_FILE);
+        append_root_blob(&path, b"first-root");
+        append_root_blob(&path, b"second-root-longer");
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(parse_root_blobs(&bytes), vec![b"first-root".to_vec(), b"second-root-longer".to_vec()]);
+        // Truncated trailing record is ignored cleanly.
+        bytes.extend_from_slice(&100u32.to_le_bytes());
+        bytes.extend_from_slice(b"partial");
+        assert_eq!(parse_root_blobs(&bytes), vec![b"first-root".to_vec(), b"second-root-longer".to_vec()]);
     }
 }
