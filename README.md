@@ -485,10 +485,15 @@ MOUSE SENSITIVITY and INVERT MOUSE Y are in the same tab. From trustno1-coder/VI
 on screen, the performance panel, a frame-rate cap), Frame generation (its amount), Picture (the
 DLSS model and sharpness, while DLSS runs) and Controls (the GTA V keys, mouse speed, invert Y,
 mouse capture). Turning DLSS on and its mode need a restart and are in the launcher.
+A row that would change nothing is grey: the frame generation amount when frame generation was not
+turned on in the launcher, and the DLSS rows while DLSS is off. The menu then says to turn it on in
+the launcher and start again, or why frame generation is waiting (DLSS off, missing files, a card
+without it).
 `Q` / `E` change tab, the arrows or `W` / `S` move, the arrows or `A` / `D` change a value, `Enter` or a click moves
 it on, `Esc` or `F1` closes. While it is open the game gets no keyboard or mouse. A change applies at once and is
-saved to `%LOCALAPPDATA%\leonida\settings\switches.json`, which the next start reads (a variable you set by hand
-still wins). Settings that need a restart are in the Leonida launcher. `F3` shows a performance panel
+saved to `%LOCALAPPDATA%\leonida\settings\switches.json`, which the next start reads, also when the game
+restarts itself or is closed with Ctrl+C. A variable you set by hand still wins, and so does a value the launcher
+sends at start: that row's help in `F1` says so. Settings that need a restart are in the Leonida launcher. `F3` shows a performance panel
 (`LEONIDA_PANEL=1` from the start). `LEONIDA_MENU=0` leaves `F1` and `F3` to the game;
 `LEONIDA_SAVED_SETTINGS=0` ignores the saved file. Details: `docs/notes/2026-11-27-frame-generation.md`.
 
