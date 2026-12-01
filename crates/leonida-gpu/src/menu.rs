@@ -11,8 +11,15 @@
 //! A change applies at once and goes into the shared settings file after
 //! 1.5 quiet seconds, and when the menu closes at the latest. Switches that
 //! need a restart are not here: the last row says they are in the launcher.
-//! PICTURE's DLSS rows (model, sharpness) act only while DLSS runs; without
-//! it their help says to turn DLSS on in the launcher.
+//! A row set outside the game for this start (the launcher's own choices, or
+//! by hand) beats the file at the next start too: its help says so.
+//!
+//! A row that changes nothing in this run is drawn grey, and neither keys nor
+//! clicks reach it, with a line saying what to turn on in the launcher:
+//! PICTURE's DLSS rows (model, sharpness) without DLSS running, and FRAME
+//! GENERATION AMOUNT when frame generation neither runs nor was asked for at
+//! the start. Asked for and not running yet, the amount stays changeable and
+//! a line says why it waits, when the start found out ([`Running`]).
 //!
 //! Keys and clicks come from `leonida_hle`'s input poll ([`input`],
 //! [`click`]), which also keeps them from the game while the menu is open
@@ -30,6 +37,7 @@ use leonida_core::switches::{self, Group, Switch};
 use crate::canvas::{
     self, ADVANCE, AMBER, DIM, FLAMINGO, GLYPH_HEIGHT, NEON, PANEL, PAPER, Picture, TEAL,
 };
+use crate::streamline::FramegenIdle;
 
 /// The tabs, in order.
 const TABS: [Group; 4] = [
@@ -173,21 +181,110 @@ fn step(nav: &mut Nav, vk: u8, rows: impl Fn(usize) -> usize) -> Do {
 /// stay in the launcher.
 const DLSS_ROWS: [&str; 2] = ["LEONIDA_DLSS_PRESET", "LEONIDA_DLSS_SHARPNESS"];
 const DLSS_OFF: &str = "DLSS is not running: turn it on in the launcher and start again.";
+const DLSS_OFF_NOTE: &str = "DLSS is off: turn it on in the launcher, then start again";
+/// The row that asks frame generation for an amount.
+const FRAMEGEN_X: &str = "LEONIDA_FRAMEGEN_X";
+const FRAMEGEN_OFF: &str = "Frame generation did not start with the game, so the amount \
+                            changes nothing. Turn it on in the Leonida launcher and start the \
+                            game again.";
+const FRAMEGEN_OFF_NOTE: &str = "Off: turn it on in the Leonida launcher, then start again";
+const FRAMEGEN_WAITS: &str = "It starts once the game is running frames with it";
 
-/// The help line of a row; `dlss`, whether DLSS runs.
-fn help(s: &Switch, dlss: bool) -> String {
-    if !dlss && DLSS_ROWS.contains(&s.name) {
-        format!("{} {DLSS_OFF}", s.help)
+/// What runs in this game, which decides the rows that change something.
+/// The menu reads it at each picture and key ([`Running::now`]); the
+/// functions below take it, so tests choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Running {
+    /// DLSS Super Resolution takes the title's upscalings.
+    dlss: bool,
+    framegen: Framegen,
+}
+
+/// Where frame generation is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framegen {
+    /// The presents have it: DLSS's or FSR 3's.
+    On(&'static str),
+    /// Asked for at the start and not running (yet): which one, and why
+    /// when the start found out.
+    Idle(&'static str, Option<FramegenIdle>),
+    /// Not asked for at the start: the amount changes nothing this run.
+    Off,
+}
+
+impl Running {
+    fn now() -> Running {
+        // As `Asked::from_env` and `fsr::asked_from_env` read them.
+        let asked = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
+        let framegen = match crate::streamline::framegen_kind() {
+            Some(kind) => Framegen::On(kind),
+            None if asked("LEONIDA_FRAMEGEN") => {
+                Framegen::Idle("DLSS", crate::streamline::framegen_idle())
+            }
+            None if asked("LEONIDA_FSR_FRAMEGEN") => {
+                Framegen::Idle("FSR 3", crate::streamline::framegen_idle())
+            }
+            None => Framegen::Off,
+        };
+        Running {
+            dlss: crate::streamline::dlss_running(),
+            framegen,
+        }
+    }
+}
+
+/// Whether changing `s` does something in this run.
+fn usable(s: &Switch, running: &Running) -> bool {
+    if DLSS_ROWS.contains(&s.name) {
+        running.dlss
+    } else if s.name == FRAMEGEN_X {
+        running.framegen != Framegen::Off
     } else {
-        s.help.to_owned()
+        true
+    }
+}
+
+/// Whether `name` was set outside the game for this start (in the launcher's
+/// own choices or by hand): such a variable beats the settings file, so the
+/// next start goes back to it whatever the menu saved. The start's own plan
+/// (the file, `leonida.toml`, the profiles) is set as variables too, and noted.
+fn set_outside(name: &str) -> bool {
+    std::env::var_os(name).is_some() && !leonida_core::graphics::applied().iter().any(|n| n == name)
+}
+
+/// The help at the bottom: the selected row's (`outside`: whether it was set
+/// outside the game), or with no row to select, what to turn on for the
+/// tab's grey ones.
+fn help(tab: usize, selected: Option<&Switch>, running: &Running, outside: bool) -> String {
+    match (selected, TABS[tab]) {
+        (Some(s), _) if outside => format!(
+            "{} is set outside the game (the launcher's choices, or by hand), so the next \
+             start goes back to that value. Change it there to keep it.",
+            s.label
+        ),
+        (Some(s), _) => s.help.to_owned(),
+        (None, Group::FrameGeneration) if running.framegen == Framegen::Off => {
+            FRAMEGEN_OFF.to_owned()
+        }
+        (None, Group::Picture) if !running.dlss => DLSS_OFF.to_owned(),
+        (None, _) => String::new(),
     }
 }
 
 /// The live switches of a group, as the menu lists them.
-fn rows(group: Group) -> Vec<&'static Switch> {
+fn listed(group: Group) -> Vec<&'static Switch> {
     switches::SWITCHES
         .iter()
         .filter(|s| s.group == group && s.live)
+        .collect()
+}
+
+/// The rows of a group keys and clicks reach, in order: the listed ones
+/// that change something in this run.
+fn rows(group: Group, running: &Running) -> Vec<&'static Switch> {
+    listed(group)
+        .into_iter()
+        .filter(|s| usable(s, running))
         .collect()
 }
 
@@ -231,11 +328,13 @@ fn row_value(s: &Switch) -> (String, bool) {
 /// A row of a tab.
 #[derive(Clone, Debug, PartialEq)]
 enum Line {
-    /// A live switch: selectable, its value changes.
+    /// A live switch and its value: selectable when `usable`, else grey and
+    /// out of reach of keys and clicks.
     Switch {
         label: String,
         value: String,
         on: bool,
+        usable: bool,
     },
     /// Something the menu shows but does not change.
     Info { label: String, value: String },
@@ -243,8 +342,8 @@ enum Line {
     Note(String),
 }
 
-fn lines(tab: usize) -> Vec<Line> {
-    let mut lines: Vec<Line> = rows(TABS[tab])
+fn lines(tab: usize, running: &Running) -> Vec<Line> {
+    let mut lines: Vec<Line> = listed(TABS[tab])
         .into_iter()
         .map(|s| {
             let (value, on) = row_value(s);
@@ -252,14 +351,22 @@ fn lines(tab: usize) -> Vec<Line> {
                 label: s.label.to_owned(),
                 value,
                 on,
+                usable: usable(s, running),
             }
         })
         .collect();
-    if TABS[tab] == Group::FrameGeneration {
-        lines.push(Line::Info {
-            label: "FRAME GENERATION TYPE".to_owned(),
-            value: framegen_type(),
-        });
+    match TABS[tab] {
+        Group::FrameGeneration => {
+            lines.push(Line::Info {
+                label: "FRAME GENERATION TYPE".to_owned(),
+                value: framegen_type(running.framegen),
+            });
+            if let Some(note) = framegen_note(running.framegen) {
+                lines.push(Line::Note(note.to_owned()));
+            }
+        }
+        Group::Picture if !running.dlss => lines.push(Line::Note(DLSS_OFF_NOTE.to_owned())),
+        _ => {}
     }
     if lines.is_empty() {
         lines.push(Line::Note(
@@ -271,19 +378,33 @@ fn lines(tab: usize) -> Vec<Line> {
 }
 
 /// The frame generation that runs, or the one asked for at the start.
-fn framegen_type() -> String {
-    let asked = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .as_deref()
-            .and_then(switches::number)
-            .is_some_and(|v| v != 0.0)
-    };
-    match crate::overlay::framegen_running() {
-        Some((kind, _)) => kind.to_owned(),
-        None if asked("LEONIDA_FRAMEGEN") => "DLSS (IDLE)".to_owned(),
-        None if asked("LEONIDA_FSR_FRAMEGEN") => "FSR 3 (IDLE)".to_owned(),
-        None => "OFF".to_owned(),
+fn framegen_type(framegen: Framegen) -> String {
+    match framegen {
+        Framegen::On(kind) => kind.to_owned(),
+        Framegen::Idle(kind, _) => format!("{kind} (IDLE)"),
+        Framegen::Off => "OFF".to_owned(),
+    }
+}
+
+/// The line under the type when frame generation does not run: what to turn
+/// on, or why it waits.
+fn framegen_note(framegen: Framegen) -> Option<&'static str> {
+    match framegen {
+        Framegen::On(_) => None,
+        Framegen::Off => Some(FRAMEGEN_OFF_NOTE),
+        Framegen::Idle(_, why) => Some(why.map_or(FRAMEGEN_WAITS, idle_note)),
+    }
+}
+
+fn idle_note(why: FramegenIdle) -> &'static str {
+    match why {
+        FramegenIdle::NeedsDlss => "Not running: it needs DLSS on in the launcher",
+        FramegenIdle::DlssFilesMissing => "Not running: NVIDIA's DLSS files were not found",
+        FramegenIdle::NoLine => "Not running: it needs SUBMIT ON A THREAD on in the launcher",
+        FramegenIdle::NotThisCard => "Not running: this card has no DLSS frame generation",
+        FramegenIdle::Refused => "Not running: is Windows' hardware GPU scheduling on?",
+        FramegenIdle::NoDlssUpscaling => "Not running: FSR 3 needs DLSS, which this card lacks",
+        FramegenIdle::FsrFilesMissing => "Not running: AMD's FSR 3 files were not found",
     }
 }
 
@@ -429,7 +550,19 @@ fn layout(
     for line in lines {
         let ty = (y + 3) * s;
         match line {
-            Line::Switch { label, value, on } => {
+            Line::Switch {
+                label,
+                value,
+                usable: false,
+                ..
+            } => {
+                p.text((PAD + 4) * s, ty, s, DIM, label);
+                let left = right.saturating_sub(canvas::text_width(value, 1));
+                p.text(left * s, ty, s, DIM, value);
+            }
+            Line::Switch {
+                label, value, on, ..
+            } => {
                 let selected = row == nav.row;
                 if selected {
                     p.fill(PAD * s, y * s, (width - 2 * PAD) * s, ROW * s, FLAMINGO);
@@ -485,13 +618,18 @@ pub(crate) fn picture(frame: (u32, u32)) -> Option<(u32, u32, Picture)> {
         state.hits = None;
         return None;
     }
-    let room = (0..TABS.len()).map(|t| lines(t).len()).max().unwrap_or(0);
-    let rows = rows(TABS[state.nav.tab]);
+    let running = Running::now();
+    let room = (0..TABS.len())
+        .map(|t| lines(t, &running).len())
+        .max()
+        .unwrap_or(0);
+    let tab = state.nav.tab;
+    let rows = rows(TABS[tab], &running);
     state.nav.row = state.nav.row.min(rows.len().saturating_sub(1));
-    let help = rows
-        .get(state.nav.row)
-        .map_or(String::new(), |s| help(s, crate::streamline::dlss_running()));
-    let (picture, hits) = layout(&state.nav, &lines(state.nav.tab), room, &help, frame)?;
+    let selected = rows.get(state.nav.row).copied();
+    let outside = selected.is_some_and(|s| set_outside(s.name));
+    let help = help(tab, selected, &running, outside);
+    let (picture, hits) = layout(&state.nav, &lines(tab, &running), room, &help, frame)?;
     let at = hits.at;
     state.hits = Some(hits);
     Some((at.0, at.1, picture))
@@ -507,8 +645,12 @@ pub fn input(pressed: &[u8]) -> bool {
     let Some(state) = guard.as_mut() else {
         return false;
     };
+    // Worked out at the first key the open menu takes: with it closed, a poll
+    // costs no more than the lock.
+    let known = std::cell::OnceCell::new();
+    let running = || known.get_or_init(Running::now);
     for &vk in pressed {
-        let count = |tab: usize| rows(TABS[tab]).len();
+        let count = |tab: usize| rows(TABS[tab], running()).len();
         match step(&mut state.nav, vk, count) {
             Do::Nothing => {}
             Do::Opened => tracing::info!("settings menu opened (F1)"),
@@ -523,7 +665,7 @@ pub fn input(pressed: &[u8]) -> bool {
                 tracing::info!(shown = !on, "performance panel (F3)");
             }
             Do::Change(how) => {
-                if let Some(s) = rows(TABS[state.nav.tab]).get(state.nav.row) {
+                if let Some(s) = rows(TABS[state.nav.tab], running()).get(state.nav.row) {
                     change(s, how);
                 }
             }
@@ -549,8 +691,10 @@ pub fn click(fx: f32, fy: f32) {
             state.nav.row = 0;
         }
         Some(Hit::Row(row)) => {
-            state.nav.row = row;
-            if let Some(s) = rows(TABS[state.nav.tab]).get(row) {
+            // The picture's rows are the usable ones: a grey row has no place
+            // to be clicked, and one that went grey since is not changed.
+            if let Some(s) = rows(TABS[state.nav.tab], &Running::now()).get(row) {
+                state.nav.row = row;
                 change(s, How::Cycle);
             }
         }
@@ -619,9 +763,40 @@ mod tests {
         switches::find(name).unwrap()
     }
 
+    /// DLSS and frame generation run: every listed row changes something.
+    const ALL_ON: Running = Running {
+        dlss: true,
+        framegen: Framegen::On("DLSS"),
+    };
+    /// Neither runs nor was asked for.
+    const NOTHING: Running = Running {
+        dlss: false,
+        framegen: Framegen::Off,
+    };
+    const WHYS: [FramegenIdle; 7] = [
+        FramegenIdle::NeedsDlss,
+        FramegenIdle::DlssFilesMissing,
+        FramegenIdle::NoLine,
+        FramegenIdle::NotThisCard,
+        FramegenIdle::Refused,
+        FramegenIdle::NoDlssUpscaling,
+        FramegenIdle::FsrFilesMissing,
+    ];
+
+    /// Every state the menu can find, for what must hold in all of them.
+    fn every_running() -> Vec<Running> {
+        let idle = |why| Running {
+            dlss: false,
+            framegen: Framegen::Idle("DLSS", why),
+        };
+        let mut all = vec![ALL_ON, NOTHING, idle(None)];
+        all.extend(WHYS.map(|why| idle(Some(why))));
+        all
+    }
+
     #[test]
     fn each_tab_lists_only_its_live_switches() {
-        let names = |g| rows(g).iter().map(|s| s.name).collect::<Vec<_>>();
+        let names = |g| listed(g).iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(
             names(Group::Display),
             [
@@ -630,30 +805,158 @@ mod tests {
                 "LEONIDA_FRAME_INTERVAL_US"
             ]
         );
-        assert_eq!(names(Group::FrameGeneration), ["LEONIDA_FRAMEGEN_X"]);
+        assert_eq!(names(Group::FrameGeneration), [FRAMEGEN_X]);
         assert_eq!(names(Group::Picture), DLSS_ROWS);
         assert_eq!(names(Group::Controls).len(), 4);
-        assert!(TABS.iter().all(|&g| rows(g).iter().all(|s| s.live)));
+        assert!(TABS.iter().all(|&g| listed(g).iter().all(|s| s.live)));
         // Turning DLSS on and its mode need a restart: never in the menu.
         for name in ["LEONIDA_DLSS", "LEONIDA_DLSS_MODE"] {
-            assert!(TABS.iter().all(|&g| rows(g).iter().all(|s| s.name != name)));
+            assert!(
+                TABS.iter()
+                    .all(|&g| listed(g).iter().all(|s| s.name != name))
+            );
         }
-        // Every live switch's help fits the help lines, with DLSS or without.
-        for s in switches::SWITCHES.iter().filter(|s| s.live) {
-            for dlss in [true, false] {
-                let lines = canvas::wrap(&help(s, dlss), (COLUMNS - 2) as usize).len();
-                assert!(lines <= HELP_LINES as usize, "{}", s.name);
+        // With everything running, every listed row is usable.
+        for &g in &TABS {
+            assert_eq!(rows(g, &ALL_ON).len(), listed(g).len(), "{g:?}");
+        }
+        // Every help fits the help lines, in every state, row selected or none.
+        for running in every_running() {
+            for tab in 0..TABS.len() {
+                let selected = rows(TABS[tab], &running);
+                let helps = selected.iter().map(|s| Some(*s)).chain([None]);
+                for s in helps {
+                    for outside in [false, true] {
+                        let text = help(tab, s, &running, outside);
+                        let lines = canvas::wrap(&text, (COLUMNS - 2) as usize).len();
+                        assert!(lines <= HELP_LINES as usize, "{text}");
+                    }
+                }
+                // The last row of every tab sends restart settings to the launcher.
+                let last = lines(tab, &running).last().cloned();
+                assert_eq!(last, Some(Line::Note(LAUNCHER.to_owned())));
             }
         }
-        // Without DLSS its rows say where to turn it on; the others do not change.
-        let model = find("LEONIDA_DLSS_PRESET");
-        assert!(help(model, false).ends_with(DLSS_OFF));
-        assert_eq!(help(model, true), model.help);
+        // A row's help is its own, whatever runs; set outside the game, it
+        // says the next start goes back to that value.
         let sens = find("LEONIDA_MOUSE_SENS");
-        assert_eq!(help(sens, false), sens.help);
-        // The last row of every tab sends restart settings to the launcher.
-        for tab in 0..TABS.len() {
-            assert_eq!(lines(tab).last(), Some(&Line::Note(LAUNCHER.to_owned())));
+        assert_eq!(help(3, Some(sens), &NOTHING, false), sens.help);
+        let outside = help(3, Some(sens), &NOTHING, true);
+        assert!(outside.starts_with("MOUSE SENSITIVITY is set outside the game"));
+        assert!(outside.contains("next start goes back to that value"));
+        // No variable of that name: not set outside.
+        assert!(!set_outside("LEONIDA_NOT_A_SWITCH_SET_ANYWHERE"));
+    }
+
+    /// The tab's index in [`TABS`].
+    fn tab_of(group: Group) -> usize {
+        TABS.iter().position(|&g| g == group).unwrap()
+    }
+
+    fn notes(lines: &[Line]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|l| match l {
+                Line::Note(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_that_change_nothing_are_grey_with_a_line_saying_why() {
+        let framegen = tab_of(Group::FrameGeneration);
+        let picture = tab_of(Group::Picture);
+        // Frame generation neither running nor asked for: the amount is grey,
+        // no key or click reaches it, and the tab says where to turn it on.
+        let off = lines(framegen, &NOTHING);
+        assert!(matches!(off[0], Line::Switch { usable: false, .. }));
+        assert!(rows(Group::FrameGeneration, &NOTHING).is_empty());
+        assert_eq!(notes(&off), [FRAMEGEN_OFF_NOTE, LAUNCHER]);
+        assert!(off.contains(&Line::Info {
+            label: "FRAME GENERATION TYPE".to_owned(),
+            value: "OFF".to_owned(),
+        }));
+        assert_eq!(help(framegen, None, &NOTHING, false), FRAMEGEN_OFF);
+        // Without DLSS, PICTURE's rows are grey the same way.
+        let dlss_off = lines(picture, &NOTHING);
+        assert!(
+            dlss_off
+                .iter()
+                .take(DLSS_ROWS.len())
+                .all(|l| matches!(l, Line::Switch { usable: false, .. }))
+        );
+        assert!(rows(Group::Picture, &NOTHING).is_empty());
+        assert_eq!(notes(&dlss_off), [DLSS_OFF_NOTE, LAUNCHER]);
+        assert_eq!(help(picture, None, &NOTHING, false), DLSS_OFF);
+        // The other tabs do not change.
+        let names = |g: Group, running: &Running| {
+            rows(g, running).iter().map(|s| s.name).collect::<Vec<_>>()
+        };
+        for g in [Group::Display, Group::Controls] {
+            assert_eq!(names(g, &NOTHING), names(g, &ALL_ON));
+            assert_eq!(lines(tab_of(g), &NOTHING), lines(tab_of(g), &ALL_ON));
+        }
+        // With both running nothing is grey and no line is added.
+        for tab in [framegen, picture] {
+            let on = lines(tab, &ALL_ON);
+            assert!(
+                !on.iter()
+                    .any(|l| matches!(l, Line::Switch { usable: false, .. }))
+            );
+            assert_eq!(notes(&on), [LAUNCHER]);
+        }
+        assert_eq!(rows(Group::FrameGeneration, &ALL_ON)[0].name, FRAMEGEN_X);
+    }
+
+    #[test]
+    fn frame_generation_asked_for_and_idle_stays_usable_and_says_why() {
+        let framegen = tab_of(Group::FrameGeneration);
+        let idle = |why| Running {
+            dlss: true,
+            framegen: Framegen::Idle("DLSS", why),
+        };
+        let waits = lines(framegen, &idle(None));
+        assert!(matches!(waits[0], Line::Switch { usable: true, .. }));
+        assert_eq!(rows(Group::FrameGeneration, &idle(None)).len(), 1);
+        assert_eq!(notes(&waits), [FRAMEGEN_WAITS, LAUNCHER]);
+        assert!(waits.contains(&Line::Info {
+            label: "FRAME GENERATION TYPE".to_owned(),
+            value: "DLSS (IDLE)".to_owned(),
+        }));
+        for why in WHYS {
+            let said = lines(framegen, &idle(Some(why)));
+            assert_eq!(notes(&said), [idle_note(why), LAUNCHER]);
+            assert_eq!(rows(Group::FrameGeneration, &idle(Some(why))).len(), 1);
+        }
+    }
+
+    #[test]
+    fn every_line_fits_the_box_in_every_state() {
+        let nav = Nav {
+            open: true,
+            ..Nav::default()
+        };
+        for running in every_running() {
+            let room = (0..TABS.len())
+                .map(|t| lines(t, &running).len())
+                .max()
+                .unwrap();
+            let mut sizes = Vec::new();
+            for tab in 0..TABS.len() {
+                let nav = Nav { tab, ..nav };
+                let all = lines(tab, &running);
+                let (p, _) = layout(&nav, &all, room, "", (1920, 1080)).unwrap();
+                sizes.push((p.width, p.height));
+                for op in &p.ops {
+                    if let canvas::Op::Text { x, text, scale, .. } = op {
+                        let right = x + canvas::text_width(text, *scale);
+                        assert!(right <= p.width - 2, "{text}");
+                    }
+                }
+            }
+            // The box keeps its size between tabs.
+            assert!(sizes.windows(2).all(|w| w[0] == w[1]), "{running:?}");
         }
     }
 
@@ -726,6 +1029,7 @@ mod tests {
             label: label.to_owned(),
             value: value.to_owned(),
             on: value == "ON",
+            usable: true,
         };
         vec![
             switch("FPS ON SCREEN", "ON"),
@@ -777,6 +1081,47 @@ mod tests {
         assert_eq!(big.width, p.width * 2);
         // Too small a frame: nothing.
         assert!(layout(&nav, &sample(), 6, "", (320, 200)).is_none());
+    }
+
+    #[test]
+    fn a_grey_row_is_drawn_dim_and_no_key_or_click_reaches_it() {
+        let grey = Line::Switch {
+            label: "DLSS MODEL".to_owned(),
+            value: "K".to_owned(),
+            on: false,
+            usable: false,
+        };
+        let mut lines = sample();
+        lines.insert(1, grey);
+        let nav = Nav {
+            open: true,
+            tab: 0,
+            row: 1,
+        };
+        let (p, hits) = layout(&nav, &lines, 6, "", (1920, 1080)).unwrap();
+        // Its label and value in DIM, no arrows round its value.
+        let text = |want: &str| {
+            p.ops.iter().find_map(|op| match op {
+                canvas::Op::Text { text, rgb, .. } if text == want => Some(*rgb),
+                _ => None,
+            })
+        };
+        assert_eq!((text("DLSS MODEL"), text("K")), (Some(DIM), Some(DIM)));
+        assert_eq!(text("< K >"), None);
+        // The rows clicks and keys reach are the three usable ones; row 1 is
+        // the second of those (PERFORMANCE PANEL), drawn below the grey one.
+        assert_eq!(hits.rows.len(), 3);
+        assert_eq!(text("< OFF >"), Some(PAPER));
+        let grey_top = hits.rows[0].1;
+        assert_eq!(hits.rows[1].0, grey_top + ROW * 2);
+        let fy = (hits.at.1 + grey_top + ROW) as f32 / 1080.0;
+        assert_eq!(hits.find(0.5, fy), None, "a click on the grey row");
+        // Keys move over the usable rows only.
+        let mut nav = nav;
+        let count = |_| hits.rows.len();
+        step(&mut nav, key::DOWN, count);
+        step(&mut nav, key::DOWN, count);
+        assert_eq!(nav.row, 0, "three rows, then round");
     }
 
     #[test]

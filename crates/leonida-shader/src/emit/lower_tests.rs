@@ -322,6 +322,20 @@ fn a_scalar_carry_chain_reaches_the_select() {
     }
 }
 
+#[test]
+fn shift_and_add_hand_their_carry_to_addc() {
+    // s_lshl1_add_u32 to s_lshl4_add_u32, then the s_addc_u32 of an address's
+    // high dword that reads their SCC.
+    for op in 0x2Eu32..=0x31 {
+        let body = [
+            0x8006_0100 | op << 23, // s_lshl<n>_add_u32 s6, s0, s1
+            0x8207_8080,            // s_addc_u32 s7, 0, 0
+            0x7E00_0207,            // v_mov_b32 v0, s7
+        ];
+        lowers_valu(&body).unwrap_or_else(|e| panic!("SOP2 {op:#x}: {e}"));
+    }
+}
+
 fn perm_features(selector: u32) -> u64 {
     // Synthetic compute shader:
     // v0 is the thread ID and can supply a dynamic selector.

@@ -15,6 +15,24 @@ pub fn run(
     run_title(exe, unimplemented, strict, execute, console).map_err(explain_commit_limit)
 }
 
+/// When the console ends the game (Ctrl+C, Ctrl+Break, its window closed,
+/// signing out, shutting down), what the F1 menu has not written yet goes
+/// into the settings file first; the default handler then ends the process
+/// as before.
+#[cfg(windows)]
+fn save_settings_when_the_console_ends() {
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn handler(_event: u32) -> windows_sys::core::BOOL {
+        leonida_hle::modules::lifecycle::save_settings();
+        FALSE
+    }
+    // SAFETY: the handler is a plain function that lives as long as the
+    // process.
+    unsafe { SetConsoleCtrlHandler(Some(handler), TRUE) };
+}
+
 #[cfg(windows)]
 fn run_title(
     exe: &Path,
@@ -34,6 +52,9 @@ fn run_title(
     leonida_hle::modules::lifecycle::wait_for_previous();
     let cfg = leonida_core::Config::load()?;
     crate::graphics::initialize(&cfg)?;
+    if execute {
+        save_settings_when_the_console_ends();
+    }
     let upscaler = start_dlss(&cfg, &console)?.or_else(|| crate::x_fsr::mode(&console));
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = leonida_loader::prepare(&original)?;
