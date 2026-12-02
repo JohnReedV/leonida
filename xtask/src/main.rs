@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod switches;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +19,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Enforce the asset policy: the repository holds only small text files
-    /// we wrote. Checks tracked and untracked-but-not-ignored files.
+    /// we wrote. Checks tracked and untracked-but-not-ignored files. Then
+    /// check that every switch a profile in gpu-profiles.json sets has a reader.
     Policy {
         /// Check only what is staged for commit (used by the pre-commit hook).
         #[arg(long)]
@@ -31,7 +33,10 @@ enum Cmd {
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
-        Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Policy { staged } => {
+            policy::run(&root, staged)?;
+            switches::run(&root)
+        }
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

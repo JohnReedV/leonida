@@ -1,39 +1,244 @@
 {
   "about": [
-    "LEONIDA_* switches the run scripts set, by graphics card (scripts/leonida-settings.ps1).",
+    "LEONIDA_* switches the executable selects by its Direct3D adapter; this catalog is embedded at build time.",
     "Every profile whose match fits the PC's card is applied, in this order; a later one overrides an earlier one.",
-    "match: vendor (nvidia, amd, intel), min_vram_mb, max_vram_mb, name (a wildcard on the card's name); empty matches every card.",
-    "opt_in: true: never applied by its match, only when LEONIDA_PROFILE names it.",
-    "A value of null unsets the switch. LEONIDA_* switches left in the PowerShell window by earlier runs are cleared first (LEONIDA_KEEP_WINDOW=1 keeps them; paths, LEONIDA_PROFILE and LEONIDA_LOG always stay).",
+    "match: vendor (nvidia, amd, intel, other), min_vram_mb, max_vram_mb, name (a wildcard on the card's name); empty matches every card.",
+    "presets: named groups selected like profiles; group members apply only when their match fits the adapter, in catalog order. Explicit profile names still bypass matching.",
+    "opt_in: true: never applied by its match, only when [graphics].profiles or LEONIDA_PROFILE names it.",
+    "A value of null cancels an earlier profile value. Explicit environment values override TOML graphics settings, which override profiles.",
     "Add a profile only with a measurement: the card, the CPU, the scene and the frame times before and after.",
-    "Your own changes go in gpu-profiles.local.json (same form, applied after this file; git ignores it).",
-    "LEONIDA_PROFILE=<name>[,<name>...] applies base and those profiles whatever the card; LEONIDA_PROFILE=none applies none."
+    "Your own changes go in gpu-profiles.local.json beside the selected config (current folder without one); same form, applied after this catalog; git ignores it.",
+    "LEONIDA_PROFILE=<name>[,<name>...] overrides [graphics].profiles: base and those profiles whatever the card; none disables profiles while keeping explicit settings. The existing value 1 is reserved for the diagnostics CPU sampler."
   ],
   "profiles": [
     {
       "name": "base",
       "match": {},
-      "measured": "victory-gta6 on an RTX 4070 (docs/fork-notes.md); kept on an RTX 3080 12 GB with a Ryzen 7 7800X3D, 2026-11-26",
+      "measured": "victory-gta6 on an RTX 4070 (docs/fork-notes.md); kept on an RTX 3080 12 GB with a Ryzen 7 7800X3D, 2026-11-26. LEONIDA_QUEUE2, LEONIDA_COPY_PLAIN, LEONIDA_BACK_OWN_VIEW and LEONIDA_INDIRECT_GATHER were measured with it on the renderer before #128; nothing reads them since, so they were taken out on 2026-11-29 (docs/notes/2026-11-29-dead-profile-switches.md).",
       "env": {
         "LEONIDA_ASYNC_SUBMIT": "1",
-        "LEONIDA_QUEUE2": "1",
         "LEONIDA_INDIRECT_WINDOW": "1",
-        "LEONIDA_COPY_PLAIN": "1",
         "LEONIDA_JOIN_PARTS": "1",
-        "LEONIDA_BACK_OWN_VIEW": "1",
-        "LEONIDA_INDIRECT_GATHER": "1",
         "LEONIDA_CARD_REHASH_RUNS": "1"
       }
+    },
+    {
+      "name": "nvidia-8gb",
+      "opt_in": true,
+      "match": {
+        "vendor": "nvidia",
+        "min_vram_mb": 7000,
+        "max_vram_mb": 8600
+      },
+      "measured": "RTX 3060 Ti 8 GB, Ryzen 5 5600, 16 GB, driver 621.40, Windows 11 26H2, after the shader warm-up, 2026-11-27: LEONIDA_TEXTURE_STAGE_MB=512 and LEONIDA_ASYNC_PRESENT=1 together. First gameplay room 130 ms and courtyard 129 ms usual frame with both, against 312-489 ms with stock defaults and 175-183 ms for the room with the same 512 MB staging but no asynchronous present (a separate staging sweep measured 312 -> 288 ms for staging alone); the courtyard kept 4,000-4,850 draws through the readings. See docs/notes/2026-11-27-nvidia-8gb-pair.md. RTX 4060 Ti 8 GB, Core i5-14400F, 32 GB, driver 621.40, Windows 11 26H2, after the shader warm-up, boat mission, one hand-played pair (tester amineourabi0), 2026-11-27: median frame 148 -> 157 ms, longest 1,087 -> 545 ms, no gain. Same card and tester, launcher pair on b89f2af, 1920x1080, 2026-11-28: 64 -> 166 ms, but the run with the profile lost the device after 4 minutes, so its window was in another scene; the card also lost the device with base alone. See docs/notes/2026-11-27-rtx4060ti-8gb-switch-tests.md. RTX 3070 Ti Laptop 8 GB, Ryzen 9 6900HX, launcher pair on b89f2af, prologue in the prison, profile run first, 2026-11-28: median frame 164 -> 209 ms with the profile, 99th percentile 1,733 -> 913 ms; one pair, and the second run may have gained from caches the first one filled. See docs/notes/2026-11-28-rtx3070ti-laptop-8gb-tester-results.md. RTX 5070 Laptop 8 GB, Core Ultra 9 275HX, driver 621.14, launcher pair on 0996bc3, 2560x1600, prologue cell, base first, 2026-11-29: median frame 585 -> 559 ms, 99th percentile 696 -> 2,178 ms, no gain; an earlier pair's profile run froze on the prologue title card, once. See docs/notes/2026-11-27-rtx-laptop-8gb-tester-reports.md. Opt-in: it has helped on one of the four 8 GB cards measured. All but the RTX 5070 Laptop pair ran on the renderer before #128; on the one since, nothing reads LEONIDA_ASYNC_PRESENT, so that pair measured the staging alone and the switch was taken out on 2026-11-29 (docs/notes/2026-11-29-dead-profile-switches.md).",
+      "env": {
+        "LEONIDA_TEXTURE_STAGE_MB": "512"
+      }
+    },
+    {
+      "name": "proton-page-writes",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "Opt-in overlapping-write guard from #135. i9-14900KS, 64 GB, RTX 5090, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, first room, 1920x1080 output: historical later-sample 3.66 -> 3.68 / 3.65 FPS; opening slower, synthetic throughput 3.7-4.0% lower. Current implementation has CPU-only tests in both switch modes, not new gameplay evidence. See docs/notes/2026-11-28-persistent-page-windows.md. Included when proton is selected; not an FPS optimization.",
+      "env": { "LEONIDA_PAGE_WINDOW_LOCK": "1" }
+    },
+    {
+      "name": "proton-uint-images",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "Opt-in integer volume correction from #120. RTX 5090, i9-14900KS, NVIDIA 580.173.02, Proton 11.0: authored 4x2x13 volume high-bit store probe, 104/104 wrong words -> 0/104 before the renderer replacement. Current renderer adaptation has authored tests; visible gameplay artifacts and long-session stability remain unresolved, with no FPS claim. See docs/notes/2026-11-27-r32-uint-volume-views.md. Included when proton is selected; other cards unmeasured.",
+      "env": { "LEONIDA_UINT_IMAGES": "1" }
+    },
+    {
+      "name": "proton-pipeline-wait",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0 and locally patched vkd3d-proton ec207, Series X at 3840x2160, first gameplay room, 2026-11-28. See docs/notes/2026-11-28-proton-pipeline-wait-profile.md for paired gameplay measurements and limits. Opt-in: avoids repeated waits for stuck pipelines; does not repair their missing output.",
+      "env": { "LEONIDA_PIPELINE_WAIT_CAP_MS": "5000" }
+    },
+    {
+      "name": "proton-buffer-exec",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, Series X at 3840x2160, 2026-11-29. Authored buffer and volume EXEC regressions pass. Paired shader guards removed 107 descriptor-type reports in the first-room diagnostic. The startup comparison also requires the corrected native compiler and resource-handle placement; guarded loads alone did not clear the GPU wait. No FPS improvement or other-card validation is claimed. See docs/notes/2026-11-29-proton-compiler-stacks.md.",
+      "env": { "LEONIDA_BUFFER_LOAD_GUARDS": "1" }
+    },
+    {
+      "name": "nvidia-code-tables",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2.0, 2026-11-26: six refused compute pipelines went from 0/6 to 6/6 created in a compile-only comparison. Restored after the renderer replacement and rechecked on the same card/driver with Proton 11.0 and a locally patched vkd3d-proton on 2026-11-28: again 0/6 to 6/6. Series X, 3840x2160 swap chain, first gameplay room: character and room surfaces became visible, movement and camera control verified; dark/missing surfaces and pipeline stalls remain. No frame-rate improvement is claimed. See docs/notes/2026-11-28-proton-code-tables.md for the configuration and limits, and docs/fork-notes.md for the earlier compile-only comparison.",
+      "env": { "LEONIDA_CODE_TABLE_CHUNKS": "1" }
+    },
+    {
+      "name": "readback-order",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS, Proton 11.0 and vkd3d-proton 3.2, 2026-11-27: shader-free one-texel copy and host-read regressions observed stale 0 before and correct 37 after in relay modes 0, 1 and 2. Gameplay frame-time cost is unmeasured; off by default pending a paired game run. See docs/fork-notes.md, texture readback ordering. That was LEONIDA_READBACK_ORDER=1 on the renderer before #128; nothing reads it since, so on 2026-11-29 it was taken out and the profile sets nothing. Its name stays so files and the proton preset that name it still load (docs/notes/2026-11-29-dead-profile-switches.md).",
+      "env": {}
     },
     {
       "name": "card-windows",
       "opt_in": true,
       "match": {},
-      "measured": "RTX 3080 12 GB, Ryzen 7 7800X3D, first rooms, 2026-11-26: usual frame 169-173 -> 149-158 ms, card time 103 -> 88 ms; but the windows take about 3.7 GB of the card and textures picked by index wait for room (host copies of textures 12,142 -> about 6,500): textures stay black. Opt-in until that is solved.",
+      "measured": "RTX 3080 12 GB, Ryzen 7 7800X3D, first rooms, 2026-11-26: usual frame 169-173 -> 149-158 ms, card time 103 -> 88 ms; but the windows take about 3.7 GB of the card and textures picked by index wait for room (host copies of textures 12,142 -> about 6,500): textures stay black. Opt-in until that is solved. Measured on the renderer before #128, with LEONIDA_WINDOW_UPLOAD=1 as well; nothing reads that since, so it was taken out on 2026-11-29 (docs/notes/2026-11-29-dead-profile-switches.md).",
       "env": {
         "LEONIDA_CARD_WINDOWS_MB": "3072",
-        "LEONIDA_WINDOW_UPLOAD": "1",
         "LEONIDA_TEXTURE_ROOM_PERCENT": "70"
+      }
+    },
+    {
+      "name": "texture-keep",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 3080 12 GB, Ryzen 7 7800X3D, driver 621.24, first rooms, two pairs of unattended runs, 2026-11-26: usual frame 156.5 -> 142 and 145 -> 130.5 ms; host copies of textures made again 14,986 -> 8,545 and 17,149 -> 5,674; but passes that made none for lack of room 96 -> 319 and 12 -> 390. RTX 4070 Ti SUPER 16 GB, Ryzen 9 7900X, driver 621.40, e2f881f, first rooms, two pairs (tester ondra), 2026-11-27: median frame 223.0 -> 227.0 and 260.8 -> 268.0 ms, no gain. Opt-in: it has helped only on the 12 GB card so far.",
+      "env": { "LEONIDA_TEXTURE_KEEP": "1" }
+    },
+    {
+      "name": "bvh-miss",
+      "opt_in": true,
+      "match": {},
+      "measured": "Not measured on Leonida. Ported from VIctory-Neo 0721b91, which measured it on an RTX 4070 Ti SUPER, Windows 10 22H2, release build, Series S, DLSS Quality, open world: plants green again (purple/magenta before), 18.0 vs 18.2 fps average. Opt-in for players who see magenta or purple plants or wet ground outdoors (seen on NVIDIA): ray-tracing node tests miss every node instead of walking structures that were never built. It turns itself off whenever LEONIDA_BVH_BUILDER=1 is set, whether or not the builder ends up running (that switch alone does not make it run yet), so the magenta can come back with it. Light bounced off nearby surfaces is lost, so some dim rooms may be a little darker. Translates the shaders again. See docs/notes/2026-11-30-bvh-miss.md.",
+      "env": { "LEONIDA_BVH_MISS": "1" }
+    },
+    {
+      "name": "nvidia-dynamic-slots",
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "Not measured in this tree. Upstream VIctory-NVIDIA d7c2d8a7 (the commit names no card, CPU or driver; that fork targets NVIDIA cards, whose view heaps are capped at 1,000,000): with 262,144 dynamic slots up to 1,900 draws were dropped in five seconds as a new area streamed in (see-through patches on the character, a ghosted picture); with 393,216 none on the same recorded walk. Each slot added is one title slot fewer kept in place (606,783 left), and an older figure in descriptor/host.rs puts the title's highest slot seen at about 720,000, so try it and report dropped draws and the picture with and without it. See docs/notes/2026-11-30-capped-dynamic-slots.md.",
+      "env": { "LEONIDA_DYNAMIC_SLOTS": "393216" }
+    },
+    {
+      "name": "nvidia-swap",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "RTX 3080 12 GB, driver 621.24, Ryzen 7 7800X3D, Series X, unattended measure-run.ps1, 2026-11-28: with base, 12.5 fps in play and 12.3 fps in the opening cutscene, against 9.2 and 3.4 fps for base alone on main; no device loss or crash report. Only this card was measured. See docs/notes/2026-11-28-nvidia-base.md. Local test of the gpu, shader, hle and formats crates of trustno1-coder/VIctory-NVIDIA 63b902f (renderer from codec-d/cool_fox f4b48ad). These are the switches the SETTINGS table of their play.rs at 63b902f turns on, renamed to LEONIDA_ (SLOT_EVICT, ALLOCATOR_TRIM and BUDGET_PACK are the memory stack by skornuta); path settings, LOG, DLSS, FRAMEGEN, FSR, MENU, FRAME_INTERVAL_US and PIPELINE_BOOK are left out. Their LEAVE_OUT (two shaders: decal heap defragmentation, heat haze) and the programs AMBIENT follows name the title's programs, so they are not here: put LEONIDA_LEAVE_OUT and LEONIDA_AMBIENT_PROGRAMS in gpu-profiles.local.json (docs/notes/2026-11-28-nvidia-base.md). Without them those two shaders run and the light stand-in does nothing. TEARING is ours: their crates allow tearing unless told not to, the runs above had it on, and here it is off unless a profile turns it on (a frame may tear on a screen without G-SYNC or FreeSync).",
+      "env": {
+        "LEONIDA_TEARING": "1",
+        "LEONIDA_THIN": "1",
+        "LEONIDA_JOIN_PARTS": "8",
+        "LEONIDA_RELAY": "2",
+        "LEONIDA_RELAY_COPY": "1",
+        "LEONIDA_WIDE_BACK": "1",
+        "LEONIDA_CARD_REHASH_RUNS": "1",
+        "LEONIDA_JOIN_COPIES": "1",
+        "LEONIDA_CARD_STEPS": "2",
+        "LEONIDA_CARD_AWAKE": "1",
+        "LEONIDA_CARD_BUFFERS_MIN_KB": "64",
+        "LEONIDA_INDIRECT_WINDOW": "1",
+        "LEONIDA_INDIRECT_BATCH": "2",
+        "LEONIDA_UPLOAD_AHEAD": "1",
+        "LEONIDA_SHOW_AFTER": "1",
+        "LEONIDA_MAP_THREADS": "1",
+        "LEONIDA_HELPER_PRIORITY": "1",
+        "LEONIDA_TEXSPK_PASS_MS": "8",
+        "LEONIDA_PASSES_HOT": "1",
+        "LEONIDA_SLOT_EVICT": "1",
+        "LEONIDA_ALLOCATOR_TRIM": "1",
+        "LEONIDA_BUDGET_PACK": "1",
+        "LEONIDA_WC_NO_BACK": "1",
+        "LEONIDA_WC_NO_BACK_MIN_KB": "1024",
+        "LEONIDA_SOFT_VIEWS": "1",
+        "LEONIDA_TEXTURE_POOL": "1",
+        "LEONIDA_RIPE_BLOCKS": "0",
+        "LEONIDA_TEXTURE_NO_WAIT": "1",
+        "LEONIDA_TEXTURE_CATCHUP": "0",
+        "LEONIDA_TEXTURE_STAGE_MS": "16",
+        "LEONIDA_LEVELS_ON_DEMAND": "0",
+        "LEONIDA_PRELUDE_UPLOADS": "1",
+        "LEONIDA_SHOW_NEW_LATER": "1",
+        "LEONIDA_POOL_SMALL": "0",
+        "LEONIDA_TABLED_REREAD": "1",
+        "LEONIDA_QUEUE_HOST_TEXTURES": "0",
+        "LEONIDA_HEAP_SYNC_FIRST": "1",
+        "LEONIDA_SYNC_IN_PLACE": "1",
+        "LEONIDA_SPANS_QUICK": "1",
+        "LEONIDA_SYNC_FINE": "1",
+        "LEONIDA_HEAP_SYNC_AT_SUBMIT": "1",
+        "LEONIDA_AMBIENT": "1",
+        "LEONIDA_AMBIENT_SHARE": "0.8",
+        "LEONIDA_AMBIENT_AIR": "1.5",
+        "LEONIDA_AMBIENT_SPECULAR": "1",
+        "LEONIDA_EARLY_DEPTH": "1"
+      }
+    },
+    {
+      "name": "proton-ambient-auto",
+      "presets": ["proton"],
+      "opt_in": true,
+      "match": { "vendor": "nvidia" },
+      "measured": "RTX 5090, i9-14900KS, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, first gameplay room, 2026-11-29. Same saved state, cache, profile and no gameplay input on current main 96b05b1 versus this branch: automatic diffuse stand-in lifted a fixed wall region's mean pixel intensity from 8.89 to 23.68; a 400-frame gameplay window took 54.71 to 55.19 seconds (7.31 to 7.25 fps, 136.8 to 138.0 ms per frame). A separate movement run verified camera and position changes through 1,000 world frames. See docs/notes/2026-11-29-proton-dark-room.md. Only the first room and this card were measured. Opt-in through the proton preset or by name; other cards and title builds are unmeasured.",
+      "env": {
+        "LEONIDA_AMBIENT": "1",
+        "LEONIDA_AMBIENT_AUTO": "1",
+        "LEONIDA_AMBIENT_SHARE": "0.8",
+        "LEONIDA_AMBIENT_AIR": "1.5"
+      }
+    },
+    {
+      "name": "ray-tracing",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 5090, i9-14900KS, 64 GB, NVIDIA 580.173.02, Pop!_OS 22.04, Proton 11.0, Series X at 3840x2160, intro and first gameplay room, 2026-11-29. All 53 builder pipelines active; a room snapshot traversed 488,803 bottom-level nodes without missing nodes, invalid bounds, invalid vertices or zero child links. One completed warm-cache comparison against main 5d7cacf8: opening 3.78 -> 2.82 FPS (264.45 -> 354.90 ms/frame), first room 5.22 -> 6.85 FPS (191.46 -> 146.09 ms/frame). The tester accidentally closed the earlier attempt; the requested rerun completed 1,000 world frames. The room improvement includes fewer long stalls; one pair does not establish a repeatable gain. See docs/notes/2026-11-29-ray-tracing.md. Opt-in; other cards and later scenes are unmeasured. Disables the ambient-light substitutes while the title's ray-traced passes run.",
+      "env": {
+        "LEONIDA_VIEW_ADDRS": "1",
+        "LEONIDA_RT_WAVES": "1",
+        "LEONIDA_BVH_BUILDER": "1",
+        "LEONIDA_BVH_RELOAD": "1",
+        "LEONIDA_BVH_INPUTS": "1",
+        "LEONIDA_BVH_COPIES": "1",
+        "LEONIDA_BVH_QUARANTINE": "0",
+        "LEONIDA_AMBIENT": "0",
+        "LEONIDA_AMBIENT_SPECULAR": "0"
+      }
+    },
+    {
+      "name": "dlss",
+      "opt_in": true,
+      "match": {},
+      "measured": "Not measured on the swap: no frame times taken with upstream's Streamline yet. Opt-in for testers with an NVIDIA RTX card and the files from scripts/get-nvidia-dlss.ps1; without those files it changes nothing. See docs/notes/2026-11-27-dlss-super-resolution.md.",
+      "env": { "LEONIDA_DLSS": "quality" }
+    },
+    {
+      "name": "dlss-framegen",
+      "opt_in": true,
+      "match": {},
+      "measured": "RTX 3080 12 GB, driver 621.24, with base and nvidia-swap, 2026-11-28: FSR 3 frame generation (DLSS Frame Generation does not run on RTX 30), 11.9 fps rendered and about 24 shown (worked out from 2x, not counted), stable for 450 s. DLSS Frame Generation on RTX 40 and 50 not run yet. See docs/notes/2026-11-28-nvidia-base.md. DLSS upscaling with frame generation: DLSS Frame Generation on an RTX 40 or 50 card, AMD FSR 3 frame generation (2x at most) on others, as VIctory-NVIDIA chooses. LEONIDA_TEXTURE_ROOM_PERCENT=80 is VIctory-NVIDIA's launcher value with frame generation on (it takes 1.5 to 2 GB of the card there), not measured here. Needs the base profile's LEONIDA_ASYNC_SUBMIT=1 (or LEONIDA_THIN=1), the files from scripts/get-nvidia-dlss.ps1 and, for FSR 3, the ones from scripts/get-amd-fsr.ps1 (leonida run offers both once, default no). See docs/notes/2026-11-27-frame-generation.md.",
+      "env": {
+        "LEONIDA_DLSS": "quality",
+        "LEONIDA_FRAMEGEN": "1",
+        "LEONIDA_FSR_FRAMEGEN": "1",
+        "LEONIDA_TEXTURE_ROOM_PERCENT": "80"
+      }
+    },
+    {
+      "name": "fixed-trips",
+      "opt_in": true,
+      "match": {},
+      "measured": "Not measured on Leonida: no game run on any card yet, only translation tests. A loop whose trip count the shader fixes (a counter from a constant to a constant) runs that count, up to 65,536, instead of being cut at the stage's cap (128 a pixel); a loop nested with another loop keeps the cap. It exists for the pixel loops that fill the environment BRDF table, 256 and 512 iterations, cut at 128, which leaves indirect light darker than on the console. Opt-in because raising the cap might lose the device: higher caps for every loop lost the card before. Translates every shader again. Ported from VIctory-NVIDIA 1d536280 and 04ad9975. See docs/notes/2026-11-30-fixed-trip-loops.md.",
+      "env": { "LEONIDA_FIXED_TRIPS": "1" }
+    },
+    {
+      "name": "amd",
+      "opt_in": true,
+      "match": { "vendor": "amd" },
+      "measured": "Not measured on AMD by us: we have no AMD card. Opt-in for players with an AMD card (never applied by its match alone): workarounds from PastiiJay/klbf-lab for AMD's shader compiler and driver, each off without this profile. On an RTX 3080 12 GB they were only shown not to break the tests. If you try it, please report your card, driver, frame times and any crash in an issue, with and without the profile. LEONIDA_ANNOTATE_LOCAL, LEONIDA_SIZE_HANDLE, LEONIDA_I64_SPLIT and LEONIDA_NAN_GUARD: see docs/notes/2026-11-28-amd-shader-workarounds.md. LEONIDA_PS_HALVES (acts only on cards whose pixel waves are 64 lanes): see docs/notes/2026-11-28-ps-halves.md. LEONIDA_SEGMENT_TIGHT=80 (flights land at once and idle host lists go while a system-memory segment of the card is over 80% full; reported on an RX 6700 XT, klbf-lab): see docs/notes/2026-11-28-segment-tight.md. LEONIDA_FSR_DLL=1, LEONIDA_X_FSR=1 and LEONIDA_X_FSR_QUALITY=quality: AMD FSR upscaling through your own copy of AMD's signed PC FidelityFX DLLs (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_upscaler_dx12.dll in the FidelityFX folder; nothing is downloaded), also on Series X; without those files the title's own upscaling runs as before: see docs/notes/2026-11-28-fsr-dll.md. One shader whose AMD driver compile never ended can be left out: klbf-lab 0b8ec7f gives its hash, and it goes in LEONIDA_LEAVE_OUT in gpu-profiles.local.json (this file names none of the title's shaders). On an RX 6000 card (RDNA 2) that still loses the device, try LEONIDA_RELAY=0 in gpu-profiles.local.json: profiles cannot match device ids.",
+      "env": {
+        "LEONIDA_ANNOTATE_LOCAL": "1",
+        "LEONIDA_SIZE_HANDLE": "1",
+        "LEONIDA_I64_SPLIT": "1",
+        "LEONIDA_NAN_GUARD": "1",
+        "LEONIDA_PS_HALVES": "1",
+        "LEONIDA_SEGMENT_TIGHT": "80",
+        "LEONIDA_FSR_DLL": "1",
+        "LEONIDA_X_FSR": "1",
+        "LEONIDA_X_FSR_QUALITY": "quality"
       }
     }
   ]

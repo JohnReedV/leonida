@@ -113,6 +113,9 @@ pub(crate) enum Cast {
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
+    // FALSE and TRUE are not emitted: WARP removes its device on them (and
+    // DXC folds them away), so constant compares lower as constants.
+    #[allow(dead_code)]
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -222,6 +225,9 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
+    /// Stores made conditional only after all block appends and phi edges settle
+    /// ([`Module::guarded_store`]): block, place in its body, condition.
+    guarded_stores: Vec<(usize, usize, V)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -391,6 +397,53 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    fn replace_phi_predecessor(&mut self, block: usize, old: usize, new: usize) {
+        for &id in &self.blocks[block].phis {
+            if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                for (_, from) in incoming {
+                    if *from == old {
+                        *from = new;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Guard just this store, keeping the instructions after it on the common path.
+    /// Callers may still append to this block, including after its terminator was set.
+    pub fn guarded_store(&mut self, block: usize, condition: V, ptr: V, value: V) {
+        self.guarded_stores
+            .push((block, self.blocks[block].body.len(), condition));
+        self.store(block, ptr, value);
+    }
+
+    /// Split after lowering has finished filling phis, before optimisation.
+    pub fn expand_guarded_stores(&mut self) {
+        // Later appends have larger places within a block. Splitting them first leaves
+        // every earlier recorded place intact, including several exchanges in a loop.
+        for (block, position, condition) in
+            std::mem::take(&mut self.guarded_stores).into_iter().rev()
+        {
+            let write = self.new_block();
+            let join = self.new_block();
+            let suffix = self.blocks[block].body.split_off(position + 1);
+            let store = self.blocks[block]
+                .body
+                .pop()
+                .expect("guarded store position");
+            assert!(matches!(self.insts[store as usize].op, Op::Store(..)));
+            let term = self.blocks[block].term.take();
+            self.blocks[write].body.push(store);
+            self.blocks[write].term = Some(Term::Br(join));
+            self.blocks[join].body = suffix;
+            self.blocks[join].term = term;
+            self.blocks[block].term = Some(Term::CondBr(condition, write, join));
+            for &to in successors(term).iter() {
+                self.replace_phi_predecessor(to, block, join);
+            }
+        }
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -550,6 +603,10 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        debug_assert!(
+            self.guarded_stores.is_empty(),
+            "guarded stores must be expanded first"
+        );
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -727,7 +784,7 @@ impl Module {
             let blk = &self.blocks[b];
             if let (Some(Term::Br(h)), true, [p]) = (
                 blk.term,
-                blk.phis.is_empty() && blk.body.is_empty(),
+                blk.phis.iter().all(|&i| !live[i as usize]) && blk.body.is_empty(),
                 &preds[b][..],
             ) && pos[h] < pos[b]
                 && !succs(*p).contains(&h)
@@ -1048,6 +1105,167 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chunked_code_tables_keep_every_address_and_bound_every_load() {
+        use crate::emit::code_table::CodeTable;
+
+        #[derive(Clone, Copy)]
+        enum Evaluated {
+            Word(u32),
+            Pointer(u32, usize),
+        }
+
+        // Execute the actual emitted SSA, including loads whose results a later select
+        // discards. This catches an out-of-bounds load from the final short chunk.
+        fn evaluate(m: &Module, result: V, input: u32) -> u32 {
+            let mut values = Vec::new();
+            for inst in &m.insts {
+                let word = |v| match v {
+                    V::Const(i) => match m.consts[i as usize].1 {
+                        Const::Int(x) => x as u32,
+                        _ => panic!("not an integer constant"),
+                    },
+                    V::Inst(i) => match values[i as usize] {
+                        Evaluated::Word(x) => x,
+                        _ => panic!("not an integer instruction"),
+                    },
+                    _ => panic!("not an integer value"),
+                };
+                let value = match &inst.op {
+                    Op::Call(_, args) => {
+                        assert!(args.is_empty());
+                        Evaluated::Word(input)
+                    }
+                    Op::Bin(op, a, b) => Evaluated::Word(match op {
+                        Bin::Sub => word(*a).wrapping_sub(word(*b)),
+                        Bin::LShr => word(*a) >> word(*b),
+                        Bin::And => word(*a) & word(*b),
+                        _ => panic!("unexpected binary operation: {op:?}"),
+                    }),
+                    Op::Cmp(op, a, b) => Evaluated::Word(u32::from(match *op {
+                        pred::IUGT => word(*a) > word(*b),
+                        pred::EQ => word(*a) == word(*b),
+                        _ => panic!("unexpected comparison"),
+                    })),
+                    Op::Select(c, t, f) => {
+                        Evaluated::Word(if word(*c) != 0 { word(*t) } else { word(*f) })
+                    }
+                    Op::Gep(_, V::Global(g), indices) => {
+                        assert_eq!(indices.len(), 2);
+                        assert_eq!(word(indices[0]), 0);
+                        Evaluated::Pointer(*g, word(indices[1]) as usize)
+                    }
+                    Op::Load(V::Inst(p)) => {
+                        let Evaluated::Pointer(g, index) = values[*p as usize] else {
+                            panic!("not a table pointer");
+                        };
+                        let init = m.globals[g as usize].init.expect("initialized table");
+                        let Const::Aggregate(elems) = &m.consts[init as usize].1 else {
+                            panic!("not a constant table");
+                        };
+                        let element = *elems.get(index).expect("every load must be in bounds");
+                        Evaluated::Word(word(V::Const(element)))
+                    }
+                    op => panic!("unexpected code-table operation: {op:?}"),
+                };
+                values.push(value);
+            }
+            let V::Inst(i) = result else {
+                panic!("not an emitted result")
+            };
+            let Evaluated::Word(result) = values[i as usize] else {
+                panic!("not a word")
+            };
+            result
+        }
+
+        for len in [1usize, 1023, 1024, 1025, 2048, 4096, 4097, 4099, 8195] {
+            let words: Vec<u32> = (0..len)
+                .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
+                .collect();
+            for (base, chunked) in [0u32, 0x1200, 0xffff_f000]
+                .into_iter()
+                .flat_map(|base| [false, true].map(|chunked| (base, chunked)))
+            {
+                let mut m = Module::default();
+                let i32t = m.int(32);
+                let fty = m.func_ty(i32t, vec![]);
+                let input = m.function("input", fty, Some(Attr::ReadNone), false);
+                let block = m.new_block();
+                let byte = m.call(block, input, vec![]);
+                let table = CodeTable::new(&mut m, base, &words, chunked);
+                let result = table.read(&mut m, block, byte);
+                let chunk_len = if chunked && len > 4096 { 1024 } else { len };
+                assert_eq!(m.globals.len(), len.div_ceil(chunk_len));
+                for g in &m.globals {
+                    assert!(matches!(
+                        m.types[g.ty.0 as usize],
+                        TypeDef::Array(n, _) if n as usize <= chunk_len
+                    ));
+                }
+                // Every byte (including unaligned reads), chunk edges, the final short
+                // chunk, instruction-prefix addresses, underflow and 32-bit wrap.
+                let bytes = (0..4 * len as u32 + 8)
+                    .map(|offset| base.wrapping_add(offset))
+                    .chain([0, 1, base.wrapping_sub(1), u32::MAX - 3, u32::MAX]);
+                for byte in bytes {
+                    let index = (byte.wrapping_sub(base) / 4) as usize;
+                    let expected = words[index.min(words.len() - 1)];
+                    assert_eq!(
+                        evaluate(&m, result, byte),
+                        expected,
+                        "{len} words, {base:#x}, {byte:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_code_tables_emit_identical_bitcode() {
+        use crate::emit::code_table::CodeTable;
+
+        // Compare with the previous single-array lowering, not another chunked reader.
+        for len in [1usize, 1024, 4096, 4097, 8195] {
+            for chunked in [false, true] {
+                if chunked && len > 4096 {
+                    continue;
+                }
+                let words: Vec<u32> = (0..len).map(|i| i as u32 ^ 0x1234_5678).collect();
+                let emit = |previous| {
+                    let mut m = Module::default();
+                    let i32t = m.int(32);
+                    let fty = m.func_ty(i32t, vec![]);
+                    let input = m.function("input", fty, Some(Attr::ReadNone), false);
+                    m.function("main", fty, None, true);
+                    let block = m.new_block();
+                    let byte = m.call(block, input, vec![]);
+                    if previous {
+                        let elems: Vec<_> = words.iter().map(|&w| m.i32(w)).collect();
+                        let arr = m.array(len as u32, i32t);
+                        let init = m.aggregate(arr, &elems);
+                        let global = m.constant_global("code", init);
+                        let base = m.i32(0x1200);
+                        let rel = m.bin(block, Bin::Sub, byte, base);
+                        let two = m.i32(2);
+                        let index = m.bin(block, Bin::LShr, rel, two);
+                        let last = m.i32(len as u32 - 1);
+                        let over = m.cmp(block, pred::IUGT, index, last);
+                        let index = m.select(block, over, last, index);
+                        let at = m.element(block, global, index);
+                        m.load(block, at);
+                    } else {
+                        let table = CodeTable::new(&mut m, 0x1200, &words, chunked);
+                        table.read(&mut m, block, byte);
+                    }
+                    m.terminate(block, Term::Ret);
+                    m.write()
+                };
+                assert_eq!(emit(false), emit(true), "{len} words, chunked={chunked}");
+            }
+        }
+    }
+
+    #[test]
     fn vbr_and_blocks() {
         let mut w = Writer::default();
         w.vbr(5, 6);
@@ -1197,6 +1415,94 @@ mod tests {
     }
 
     #[test]
+    fn empty_latch_with_dead_phis_is_folded() {
+        // Two identical loops except one has an unread phi in its empty latch;
+        // both must fold the latch and emit identical bitcode.
+        let build = |with_dead_phi: bool| {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let void = m.void();
+            let fty = m.func_ty(void, vec![i32t]);
+            let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.function("main", main_ty, None, true);
+            let (entry, head, body, latch, exit) = (
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+                m.new_block(),
+            );
+            let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
+            m.terminate(entry, Term::Br(head));
+            let i = m.phi(head, i32t);
+            m.terminate(head, Term::Br(body));
+            let next = m.bin(body, Bin::Add, i, one);
+            let cond = m.cmp(body, pred::IULT, next, ten);
+            m.terminate(body, Term::CondBr(cond, latch, exit));
+            if with_dead_phi {
+                let dead = m.phi(latch, i32t);
+                m.set_phi(dead, vec![(next, body)]);
+            }
+            m.terminate(latch, Term::Br(head));
+            m.set_phi(i, vec![(z, entry), (next, latch)]);
+            let _ = m.call(exit, f, vec![next]);
+            m.terminate(exit, Term::Ret);
+            m.write()
+        };
+        assert_eq!(build(false), build(true));
+    }
+
+    /// Each guarded store ends up alone in its own block, and the loop's phi
+    /// names a block that really branches to it, including for a store
+    /// added after the block's terminator was set.
+    #[test]
+    fn guarded_stores_split_only_themselves_off() {
+        let mut m = Module::default();
+        let [entry, header, exit] = [(); 3].map(|()| m.new_block());
+        let (zero, one, three) = (m.i32(0), m.i32(1), m.i32(3));
+        let ptr = m.global("mailbox", m.type_of(zero), 3);
+        let count = m.phi(header, m.type_of(zero));
+        let next = m.bin(header, Bin::Add, count, one);
+        let first = m.cmp(header, pred::EQ, count, zero);
+        m.guarded_store(header, first, ptr, next);
+        let repeat = m.cmp(header, pred::IULT, next, three);
+        m.set_phi(count, vec![(zero, entry), (next, header)]);
+        m.terminate(entry, Term::Br(header));
+        m.terminate(header, Term::CondBr(repeat, header, exit));
+        m.guarded_store(header, first, ptr, one);
+        m.terminate(exit, Term::Ret);
+
+        m.expand_guarded_stores();
+
+        assert!(m.guarded_stores.is_empty());
+        let stores: Vec<usize> = (0..m.blocks.len())
+            .filter(|&b| {
+                m.blocks[b]
+                    .body
+                    .iter()
+                    .any(|&i| matches!(m.insts[i as usize].op, Op::Store(..)))
+            })
+            .collect();
+        assert_eq!(stores.len(), 2);
+        for &b in &stores {
+            assert_eq!(m.blocks[b].body.len(), 1, "only the store is conditional");
+            assert!(matches!(m.blocks[b].term, Some(Term::Br(_))));
+        }
+        assert!(matches!(m.blocks[header].term, Some(Term::CondBr(c, _, _)) if c == first));
+        for (b, block) in m.blocks.iter().enumerate() {
+            for &p in &block.phis {
+                let Op::Phi(incoming) = &m.insts[p as usize].op else {
+                    unreachable!()
+                };
+                for &(_, from) in incoming {
+                    assert!(successors(m.blocks[from].term).contains(&b), "phi edge {from} to {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn successors_of_each_terminator() {
         assert!(successors(None).is_empty());
         assert!(successors(Some(Term::Ret)).is_empty());
@@ -1238,3 +1544,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod execute;

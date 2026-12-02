@@ -1,7 +1,7 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content and by the translator
-//! that translated it (its source fingerprint and settings, see `build`), so
-//! a changed translator never serves an old translation. Entries go through
+//! (the BLAKE3 of its sources) and its settings, so a changed translator
+//! never serves an old translation. Entries go through
 //! `leonida-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use leonida_pipeline::{Cache, Converter};
-use leonida_shader::emit::{HostShader, StaticSampler, UserData};
+use leonida_shader::emit::{HostShader, ImageBinding, StaticSampler, UserData};
 use leonida_shader::resource::RootIndexedView;
 use leonida_shader::{HwStage, RootType};
 
@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -37,68 +39,145 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies the translation, besides the container: the shader
-/// crate's fingerprint (its source, every switch it reads, the host facts the
-/// device gave it, the loop limit, barrier waits and clean-up passes) and
-/// this file's encoding of the result. Not the whole executable any more: a
-/// rebuild that leaves the translator alone keeps its translations (each new
-/// build used to translate the title's thousands of shaders again, which kept
-/// the first minutes of every test run short of pipelines).
-/// `LEONIDA_SHADER_CACHE_KEY=exe` restores the old key (the executable's hash).
-/// Worked out per lookup, so a translation made before the device said its
-/// wave size is never filed under the later key.
-fn build() -> [u8; 32] {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    let limit = leonida_shader::emit::loop_limit();
-    if limit != leonida_shader::emit::DEFAULT_LOOP_LIMIT {
-        WARNED.call_once(|| tracing::warn!(limit, "LEONIDA_SHADER_LOOP_LIMIT: translated loops stop sooner"));
-    }
-    static EXE: OnceLock<Option<[u8; 32]>> = OnceLock::new();
-    let exe = EXE.get_or_init(|| {
-        if std::env::var_os("LEONIDA_SHADER_CACHE_KEY").is_some_and(|v| v == "exe") {
-            match std::env::current_exe().and_then(std::fs::read) {
-                Ok(bytes) => Some(*blake3::hash(&bytes).as_bytes()),
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot read our executable; keying on the translator");
-                    None
-                }
-            }
-        } else {
-            None
+/// Translator switches whose values are part of the key ([`build`]). Without them here a run
+/// with `LEONIDA_WAVE_WIDE=0` was served the translations an earlier run of the same executable
+/// had cached with the switch unset.
+const KEYED: &[&str] = &[
+    // the form of a wave64 program
+    "LEONIDA_DUAL_LANE_WAVE64",
+    "LEONIDA_WAVE_WIDE",
+    "LEONIDA_WAVE_DEEP_SKIPS",
+    "LEONIDA_WAVE_OWN_BITS",
+    "LEONIDA_WAVE_LOCAL",
+    "LEONIDA_UINT_IMAGES",
+    "LEONIDA_BUFFER_LOAD_GUARDS",
+    "LEONIDA_CODE_TABLE_CHUNKS",
+    "LEONIDA_F16_NEAREST",
+    "LEONIDA_FILTER_3D",
+    "LEONIDA_HELPER_OWN",
+    "LEONIDA_FIRSTLANE_OWN",
+    "LEONIDA_FIRST_HALF",
+    "LEONIDA_STRICT_JOINS",
+    "LEONIDA_MESH_OUTPUT_STRICT",
+    "LEONIDA_BVH_FENCES",
+    "LEONIDA_BVH_BOUNDS",
+    "LEONIDA_THREAD_TICKET",
+    "LEONIDA_LDS_LOOP_ATOMICS",
+    "LEONIDA_LDS_BOUNDS",
+    "LEONIDA_LDS_BOUNDS_EXEMPT",
+    // loops of fixed count past the stage's loop cap (`emit/trips.rs`)
+    "LEONIDA_FIXED_TRIPS",
+    // the AMD compiler workarounds (`leonida-shader`'s `emit/amd.rs`)
+    "LEONIDA_ANNOTATE_LOCAL",
+    "LEONIDA_SIZE_HANDLE",
+    "LEONIDA_I64_SPLIT",
+    "LEONIDA_NAN_GUARD",
+    // wave32 pixel and vertex programs per half wave (`emit/halves.rs`)
+    "LEONIDA_PS_HALVES",
+];
+
+fn append_switches(
+    bytes: &mut Vec<u8>,
+    value: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    for name in KEYED {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'=');
+        if let Some(value) = value(name) {
+            bytes.extend_from_slice(value.as_encoded_bytes());
         }
-    });
-    let mut h = blake3::Hasher::new();
-    h.update(b"leonida shader cache key 2\0");
-    if let Some(exe) = exe {
-        h.update(exe);
+        bytes.push(0);
     }
-    h.update(&leonida_shader::emit::translation_fingerprint());
-    h.update(include_bytes!("shader_cache.rs"));
-    *h.finalize().as_bytes()
 }
 
-/// The offline warm-up (`leonida translate --warm`): `container` is
-/// translated into the cache unless it is there already. `Ok(true)`: it
-/// was translated now. Needs [`use_shader_cache`] and the same host facts
-/// the run will have (`leonida_shader::emit::translation_fingerprint`).
-pub fn warm(container: &[u8]) -> Result<bool, String> {
-    let cache = CACHE.get().ok_or("no shader cache")?;
-    let ran = AtomicBool::new(false);
-    let translate = |c: &[u8]| {
-        ran.store(true, Ordering::Relaxed);
-        leonida_shader::emit::translate(c).map_err(|e| e.to_string())
-    };
-    cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
+/// What identifies a translation beside its container: the translator
+/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
+/// what it was told of the host. Not our executable: a rebuild of anything
+/// else used to translate every shader again.
+fn build() -> [u8; 32] {
+    // The view heap's null slot differs by host GPU: a translation cached
+    // without the clamp must not be served (`host_settings` below).
+    crate::descriptor::host::probe_view_limit();
+    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
+    let fixed = FIXED.get_or_init(|| {
+        let limit = leonida_shader::emit::loop_limit();
+        if limit != leonida_shader::emit::DEFAULT_LOOP_LIMIT {
+            tracing::warn!(
+                limit,
+                "LEONIDA_SHADER_LOOP_LIMIT: translated loops stop sooner"
+            );
+        }
+        let mut bytes = env!("LEONIDA_TRANSLATOR").as_bytes().to_vec();
+        bytes.extend_from_slice(&limit.to_le_bytes());
+        // Which group barriers wait is part of the translation too.
+        bytes.push(leonida_shader::emit::group_sync());
+        append_switches(&mut bytes, |name| std::env::var_os(name));
+        // So is whether pixel programs keep the console's early depth test
+        // (`LEONIDA_EARLY_DEPTH=1`): only while it is on, so that the
+        // translations cached without it are still served without it.
+        if leonida_shader::emit::early_depth() {
+            tracing::info!(
+                "LEONIDA_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"LEONIDA_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // So is whether node tests miss every node (`LEONIDA_BVH_MISS=1`, never
+        // with `LEONIDA_BVH_BUILDER=1`): what the shader crate decided from
+        // both, not the variable, and only while it is on.
+        if leonida_shader::emit::bvh_miss() {
+            tracing::info!(
+                "LEONIDA_BVH_MISS=1: ray-tracing node tests miss every node and read none"
+            );
+            bytes.extend_from_slice(b"LEONIDA_BVH_MISS=1");
+            bytes.push(0);
+        }
+        // And which clean-up passes ran over the translated code.
+        bytes.extend_from_slice(&leonida_shader::emit::shader_opt().to_le_bytes());
+        bytes
+    });
+    let mut hash = blake3::Hasher::new();
+    hash.update(fixed);
+    for value in leonida_shader::emit::host_settings() {
+        hash.update(&value.to_le_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// What tells one set of translations from another ([`build`]).
+pub(crate) fn translation() -> [u8; 32] {
+    build()
+}
+
+/// Puts the translation of `container` into the cache before any title asks
+/// for it (`leonida shaders`): whether it was there already, or why it does
+/// not translate. The host is opened first, as a run does: what the card
+/// can do decides the form of some programs.
+pub fn precompile(container: &[u8]) -> Result<bool, String> {
+    let _ = crate::host::host();
+    let misses = MISSES.load(Ordering::Relaxed);
+    host_shader(container)?;
+    // (Counts other threads' misses too: the caller only adds them up.)
+    Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| leonida_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
+    // (The container's shader hash as the log prints it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        leonida_shader::emit::with_program(&hash[..16], || leonida_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
-    }
+    }?;
+    // Its static samplers into the list every process makes them from.
+    #[cfg(windows)]
+    crate::pipeline::samplers::know(&shader.static_samplers);
+    Ok(shader)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -155,7 +234,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -246,6 +325,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.image_bindings.len() as u32);
+    for b in &s.image_bindings {
+        for value in [b.word, u32::from(b.slot), b.dword, u32::from(b.uav)] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -314,7 +399,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
-    r.0.is_empty().then_some(HostShader {
+    let n = r.word()? as usize;
+    if n > 64 { return None; }
+    let mut image_bindings = Vec::with_capacity(n);
+    for _ in 0..n {
+        image_bindings.push(ImageBinding {
+            word: r.word()?,
+            slot: u8::try_from(r.word()?).ok()?,
+            dword: r.word()?,
+            uav: match r.word()? { 0 => false, 1 => true, _ => return None },
+        });
+    }
+    let shader = HostShader {
         stage,
         dxil,
         user_data,
@@ -324,7 +420,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
-    })
+        image_bindings,
+    };
+    (r.0.is_empty() && shader.image_bindings_valid()).then_some(shader)
 }
 
 #[cfg(test)]
@@ -358,7 +456,44 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            image_bindings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn image_binding_manifest_round_trips_and_rejects_malformed_words() {
+        let mut value = shader();
+        value.image_bindings = vec![ImageBinding { word: 9, slot: 1, dword: 8, uav: true }];
+        assert_eq!(decode(&encode(&value)), Some(value.clone()));
+        assert_eq!(value.user_data_dwords(), 12);
+        for binding in [
+            ImageBinding { word: 64, ..value.image_bindings[0] },
+            ImageBinding { word: 8, ..value.image_bindings[0] },
+            ImageBinding { slot: 64, ..value.image_bindings[0] },
+            ImageBinding { slot: 2, ..value.image_bindings[0] },
+            ImageBinding { dword: 1, ..value.image_bindings[0] },
+            ImageBinding { dword: u32::MAX - 7, ..value.image_bindings[0] },
+        ] {
+            let mut bad = value.clone();
+            bad.image_bindings[0] = binding;
+            assert!(decode(&encode(&bad)).is_none());
+        }
+        for binding in [
+            ImageBinding { word: 10, ..value.image_bindings[0] },
+            ImageBinding { dword: 16, ..value.image_bindings[0] },
+        ] {
+            let mut bad = value.clone();
+            bad.image_bindings.push(binding);
+            assert!(decode(&encode(&bad)).is_none());
+        }
+        let bytes = encode(&value);
+        for cut in 1..=20 { assert!(decode(&bytes[..bytes.len() - cut]).is_none()); }
+        let mut bad = bytes.clone();
+        let n = bad.len();
+        bad[n - 4..].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode(&bad).is_none());
+        bad[n - 20..n - 16].copy_from_slice(&65u32.to_le_bytes());
+        assert!(decode(&bad).is_none());
     }
 
     #[test]
@@ -404,6 +539,51 @@ mod tests {
             }
         }
         files
+    }
+
+    /// A translation made with an AMD workaround on is never served to a run with it off.
+    #[test]
+    fn the_amd_workarounds_are_part_of_the_key() {
+        for name in [
+            "LEONIDA_ANNOTATE_LOCAL",
+            "LEONIDA_SIZE_HANDLE",
+            "LEONIDA_I64_SPLIT",
+            "LEONIDA_NAN_GUARD",
+            "LEONIDA_PS_HALVES",
+        ] {
+            assert!(KEYED.contains(&name), "{name}");
+        }
+    }
+
+    /// A translation made with fixed-count loops run in full is never served to a run without.
+    #[test]
+    fn fixed_trip_loops_are_part_of_the_key() {
+        assert!(KEYED.contains(&"LEONIDA_FIXED_TRIPS"));
+    }
+
+    /// A program kept to its header's shared memory is never served to a run that lists it.
+    #[test]
+    fn the_lds_bounds_switches_are_part_of_the_key() {
+        for name in ["LEONIDA_LDS_BOUNDS", "LEONIDA_LDS_BOUNDS_EXEMPT"] {
+            assert!(KEYED.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn code_table_shape_is_part_of_the_translation_key() {
+        let fingerprint = |setting: Option<&str>| {
+            let mut bytes = b"same translator source and host".to_vec();
+            append_switches(&mut bytes, |name| {
+                if name == "LEONIDA_CODE_TABLE_CHUNKS" {
+                    setting.map(Into::into)
+                } else {
+                    None
+                }
+            });
+            blake3::hash(&bytes)
+        };
+        assert_ne!(fingerprint(None), fingerprint(Some("1")));
+        assert_ne!(fingerprint(Some("0")), fingerprint(Some("1")));
     }
 
     #[test]

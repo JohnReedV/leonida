@@ -1,0 +1,50 @@
+--- a/opcodes/opcodes_dxil_builtins.cpp
++++ b/opcodes/opcodes_dxil_builtins.cpp
+@@ -1159,7 +1159,7 @@
+ 	if (!get_constant_operand(instruction, 0, &opcode))
+ 		return false;
+ 
+-	if (impl.options.descriptor_qa_enabled && impl.options.descriptor_qa_sink_handles)
++	if (impl.options.descriptor_qa_sink_handles)
+ 		analyze_descriptor_handle_sink(impl, instruction, bb);
+ 
+ 	// Mark struct types which are never really used as "proper" struct types.
+@@ -1195,7 +1195,7 @@
+ 		else if (static_cast<DXIL::ResourceType>(resource_type_operand) == DXIL::ResourceType::CBV)
+ 			impl.llvm_value_to_cbv_resource_index_map[instruction] = resource_range;
+ 
+-		if (impl.options.descriptor_qa_enabled && impl.options.descriptor_qa_sink_handles)
++		if (impl.options.descriptor_qa_sink_handles)
+ 			impl.resource_handle_to_block[instruction] = bb;
+ 		break;
+ 	}
+@@ -1215,7 +1215,7 @@
+ 
+ 		impl.llvm_active_global_resource_variables.insert(itr->second.variable);
+ 
+-		if (impl.options.descriptor_qa_enabled && impl.options.descriptor_qa_sink_handles)
++		if (impl.options.descriptor_qa_sink_handles)
+ 			impl.resource_handle_to_block[instruction] = bb;
+ 		break;
+ 	}
+@@ -1288,7 +1288,7 @@
+ 				impl.llvm_value_to_cbv_resource_index_map[instruction] = meta.binding_index;
+ 		}
+ 
+-		if (impl.options.descriptor_qa_enabled && impl.options.descriptor_qa_sink_handles)
++		if (impl.options.descriptor_qa_sink_handles)
+ 			impl.resource_handle_to_block[instruction] = bb;
+ 		break;
+ 	}
+--- a/opcodes/dxil/dxil_resources.cpp
++++ b/opcodes/dxil/dxil_resources.cpp
+@@ -2020,8 +2020,7 @@
+ 
+ static bool resource_handle_needs_sink(Converter::Impl &impl, const llvm::CallInst *instruction)
+ {
+-	return impl.options.descriptor_qa_enabled &&
+-	       impl.options.descriptor_qa_sink_handles &&
++	return impl.options.descriptor_qa_sink_handles &&
+ 	       impl.resource_handles_needing_sink.count(instruction);
+ }
+ 

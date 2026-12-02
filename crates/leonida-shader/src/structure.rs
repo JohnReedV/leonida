@@ -35,6 +35,8 @@ impl Bool {
 /// What a variable of [`Bools`] stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Atom {
+    /// The initial EXEC bit of a thread-counted dispatch, before explicit EXEC writes.
+    Entry,
     /// The lane's bit of the compare or carry result in this VALU-written
     /// value, before EXEC masking.
     Lane(Value),
@@ -437,6 +439,11 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Those of [`Self::wide`] that each host wave decides for itself, from its own lanes
+    /// ([`structure_wide_host`]): the branches that close or leave a loop. Two host waves of
+    /// one console wave may then go different ways, so their blocks are not ones every lane
+    /// of the console wave runs.
+    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -469,8 +476,34 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_wide_host(program, wide, &HashSet::new())
+}
+
+/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
+/// on its own ([`Structured::host_wide`]). For the branches that close or leave a loop a lane
+/// would otherwise leave when its own bit says so: a host whose lanes do not come together
+/// again behind such a loop (NVIDIA: lanes that left early run on in a wave of their own)
+/// would give the cross-lane code behind it a part of the wave.
+pub fn structure_wide_host(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    structure_entry(program, wide, host, false)
+}
+
+/// A partial dispatch's initial EXEC is distinct from an explicit all-lanes mask.
+/// Host lanes outside the dispatch stay available for cross-wave exchanges.
+pub(crate) fn structure_entry(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+    partial: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    l.partial = partial;
+    l.wide = wide.union(host).copied().collect();
+    l.host = host.difference(wide).copied().collect();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -532,6 +565,9 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    partial: bool,
+    /// See [`Structured::host_wide`].
+    host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -615,6 +651,8 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            partial: false,
+            host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
@@ -647,7 +685,8 @@ impl<'a> Lanes<'a> {
             } else {
                 lo
             };
-            self.masks.insert((lo, hi), Bool::TRUE);
+            let entry = if self.partial { self.b.atom(Atom::Entry, 0) } else { Bool::TRUE };
+            self.masks.insert((lo, hi), entry);
             self.active.insert(lo);
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
@@ -792,6 +831,9 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
+                // Reachability is fixed within the block. Vector instructions
+                // with the same EXEC therefore need the same guard.
+                let mut last_guard = None;
                 block
                     .insts
                     .iter()
@@ -801,8 +843,16 @@ impl<'a> Lanes<'a> {
                         | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
                             None
                         }
-                        (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n])),
+                        (&Some(e), _) => {
+                            if let Some((prev, guard)) = last_guard
+                                && prev == e
+                            {
+                                return guard;
+                            }
+                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
+                            last_guard = Some((e, guard));
+                            guard
+                        }
                     })
                     .collect()
             })
@@ -849,6 +899,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: self.host,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -1575,6 +1626,37 @@ mod tests {
         assert_eq!(s.guards[0][0], None, "the compare runs in every lane");
         let g = s.guards[0][1].expect("guard");
         assert!(matches!(s.bools.support(g)[..], [Atom::Lane(_)]));
+    }
+
+    #[test]
+    fn guards_follow_exec_and_block_reachability() {
+        let p = build(
+            &[
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7E04_0280, // v_mov_b32 v2, 0
+                0xBF88_0005, // s_cbranch_execz -> end
+                0x7E06_0280, // v_mov_b32 v3, 0
+                0x7DA4_0880, // v_cmpx_eq_u32 exec, 0, v4
+                0x7E06_0280, // v_mov_b32 v3, 0
+                0xBE82_0480, // s_mov_b64 s[2:3], 0
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let lane = |block: usize, i: usize| {
+            Atom::Lane(p.blocks[block].insts[i].write(Reg::S(EXEC)).unwrap())
+        };
+        let a = s.guards[0][1].unwrap();
+        let b = s.guards[1][2].unwrap();
+        assert_eq!(s.bools.node(a), Some((lane(0, 0), Bool::FALSE, Bool::TRUE)));
+        assert_eq!(s.guards[0], [None, Some(a), Some(a), None]);
+        // The fallthrough already implies the first compare. Only the second
+        // compare needs testing, and the scalar move never needs a guard.
+        assert_eq!(s.bools.node(b), Some((lane(1, 1), Bool::FALSE, Bool::TRUE)));
+        assert_eq!(s.guards[1], [None, None, Some(b), None, Some(b)]);
     }
 
     #[test]

@@ -7,13 +7,36 @@
 
 #[path = "console_insn_decode.rs"]
 mod decode;
+#[path = "console_insn_patch.rs"]
+mod patch;
 
 use decode::ConsoleOnly;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const CONTINUE_EXECUTION: i32 = -1;
+
+/// Claims the first warning for a kind of instruction, regardless of its operands.
+/// Seen kinds take only a load: the exception handler need not lock on every wait hint.
+fn first_observation(seen: &AtomicU16, instruction: ConsoleOnly) -> bool {
+    let bit = match instruction {
+        ConsoleOnly::Clwb => 1 << 0,
+        ConsoleOnly::Clzero => 1 << 1,
+        ConsoleOnly::ClzeroLoop { .. } => 1 << 2,
+        ConsoleOnly::ClzeroStep { .. } => 1 << 3,
+        ConsoleOnly::Rdpru => 1 << 4,
+        ConsoleOnly::Monitorx => 1 << 5,
+        ConsoleOnly::Mwaitx => 1 << 6,
+        ConsoleOnly::Rdpid(_) => 1 << 7,
+        ConsoleOnly::Extrq { .. } => 1 << 8,
+        ConsoleOnly::Insertq { .. } => 1 << 9,
+        ConsoleOnly::Ud2 => return false, // the title's own trap is not emulated or logged
+    };
+    // Only warning ownership is shared, not data published by another thread. The RMW
+    // chooses exactly one caller when several threads first see the same kind together.
+    seen.load(Relaxed) & bit == 0 && seen.fetch_or(bit, Relaxed) & bit == 0
+}
 
 /// Whether what Windows said about memory is remembered per thread (the regions it found
 /// writable, the code bytes it found readable) and not asked again at every emulated
@@ -77,6 +100,16 @@ thread_local! {
     static WAIT: Cell<(u64, u64, usize, u64, u32)> = const { Cell::new((0, 0, 0, 0, 0)) };
 }
 
+/// Exact integer microseconds; the common 10 MHz counter needs only a narrow division.
+/// Other counter frequencies retain the wide multiply so a long uptime cannot overflow.
+fn counter_us(ticks: u64, per_second: u64) -> u64 {
+    if per_second == 10_000_000 {
+        ticks / 10
+    } else {
+        (ticks as u128 * 1_000_000 / per_second as u128) as u64
+    }
+}
+
 /// Microseconds on the performance counter.
 fn clock_us() -> u64 {
     static PER_SECOND: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -89,7 +122,7 @@ fn clock_us() -> u64 {
     let mut now = 0i64;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now) };
-    (now as u128 * 1_000_000 / per_second as u128) as u64
+    counter_us(now as u64, per_second as u64)
 }
 
 /// Whether events are said one by one now: four seconds of every two minutes of the wall
@@ -126,8 +159,7 @@ fn wait_ended(begin: u64, last: u64, address: usize, wanted: u64, spins: u32) {
 }
 
 /// A `mwaitx` of this thread: part of the wait under way, or the first of a new one.
-fn wait_step() {
-    let now = clock_us();
+fn wait_step(now: u64) {
     let (address, wanted) = MONITOR.with(Cell::get);
     let (begin, last, was_at, was_for, spins) = WAIT.with(Cell::get);
     if begin != 0 && was_at == address && was_for == wanted && now.saturating_sub(last) < 2_000 {
@@ -141,8 +173,8 @@ fn wait_step() {
 }
 
 /// A line every five seconds: exceptions a second by kind, and the waits that ended.
-fn line() {
-    let now = clock_us() / 1000;
+fn line(now_us: u64) {
+    let now = now_us / 1000;
     let last = LINE_AT.load(Relaxed);
     if now < last + 5_000 || LINE_AT.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
@@ -313,6 +345,17 @@ unsafe fn clzero_loop15(ctx: &mut CONTEXT, rip: usize, ptr_reg: u8, end_reg: u8)
     Some(true)
 }
 
+/// A wait hint emulated at `rip` (`code` its bytes, `len` its length): counted, and its site
+/// patched if it is the plain three-byte form (`LEONIDA_MWAITX_PATCH=1`). This exception
+/// is emulated all the same; the next run of the site takes none.
+fn patch_hint(rip: usize, code: &[u8], len: usize) {
+    patch::emulated();
+    if let (3, Ok(bytes)) = (len, <[u8; 3]>::try_from(&code[..len])) {
+        // SAFETY: the processor just refused the hint at `rip`, in the title's code.
+        unsafe { patch::site(rip, bytes) };
+    }
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -341,16 +384,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
-    static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
-    if let Ok(mut seen) = SEEN.lock()
-        && !seen.contains(&std::mem::discriminant(&what))
-    {
-        seen.push(std::mem::discriminant(&what));
-        if what != ConsoleOnly::Ud2 {
-            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
-        }
+    if patch::is_replacement(rip, code) {
+        // Fetched before another thread patched it: it runs again, patched.
+        patch::stale();
+        return CONTINUE_EXECUTION;
     }
+    let Some((what, len)) = decode::decode(code) else { return 0 };
+    static SEEN: AtomicU16 = AtomicU16::new(0);
+    if first_observation(&SEEN, what) {
+        tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
+    }
+    let mut wait_at = None;
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
@@ -368,10 +412,19 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Monitorx => {
             KINDS[K_MONITORX].fetch_add(1, Relaxed);
             MONITOR.with(|m| m.set((ctx.Rax as usize, ctx.Rsi)));
+            if patch::on() {
+                patch_hint(rip, code, len);
+            }
         }
         ConsoleOnly::Mwaitx => {
             KINDS[K_MWAITX].fetch_add(1, Relaxed);
-            wait_step();
+            if patch::on() {
+                patch_hint(rip, code, len);
+            }
+            let now = clock_us();
+            wait_step(now);
+            // The rate line can use this same sample; it needs no second counter read.
+            wait_at = Some(now);
             std::hint::spin_loop()
         }
         ConsoleOnly::Clzero | ConsoleOnly::ClzeroStep { .. } => {
@@ -388,7 +441,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 ctx.Rip += len as u64;
                 EMULATED.fetch_add(1, Relaxed);
                 KINDS[K_LOOP15].fetch_add(1, Relaxed);
-                line();
+                line(clock_us());
                 return CONTINUE_EXECUTION;
             }
             KINDS[K_CLZERO].fetch_add(1, Relaxed);
@@ -403,6 +456,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             KINDS[K_LOOP12].fetch_add(1, Relaxed);
+            if len == 12 && patch::clzero_on() {
+                // SAFETY: the processor just refused the 12-byte clzero loop at `rip`.
+                unsafe { patch::clzero_loop(rip, &code[..12]) };
+            }
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
             let regs: [u64; 16] = [
                 ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.Rbx, ctx.Rsp, ctx.Rbp, ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12, ctx.R13, ctx.R14, ctx.R15,
@@ -481,7 +538,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     ) {
         KINDS[K_OTHER].fetch_add(1, Relaxed);
     }
-    line();
+    let now = wait_at.unwrap_or_else(clock_us);
+    line(now);
+    if patch::on() {
+        patch::line(now);
+    }
     ctx.Rip += len as u64;
     // How often this runs at all (each one is an exception: a trip into Windows and back).
     let emulated = EMULATED.fetch_add(1, Relaxed) + 1;
@@ -499,6 +560,245 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_microseconds_match_wide_arithmetic() {
+        // Tick boundaries, long uptimes, and counters that cannot use the 10 MHz path.
+        let frequencies = [
+            1,
+            3,
+            32_768,
+            1_000_000,
+            3_579_545,
+            10_000_000,
+            24_000_000,
+            3_000_000_000,
+            i64::MAX as u64,
+        ];
+        let check = |ticks: u64, frequency: u64| {
+            let expected = (ticks as u128 * 1_000_000 / frequency as u128) as u64;
+            assert_eq!(
+                counter_us(ticks, frequency),
+                expected,
+                "{ticks} / {frequency}"
+            );
+        };
+        for frequency in frequencies {
+            for ticks in [
+                0,
+                1,
+                9,
+                10,
+                11,
+                frequency - 1,
+                frequency,
+                frequency + 1,
+                u64::MAX / 1_000_000,
+                u64::MAX / 1_000_000 + 1,
+                i64::MAX as u64,
+            ] {
+                check(ticks, frequency);
+            }
+            let mut ticks = 7u64;
+            for _ in 0..10_000 {
+                ticks = ticks
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                check(ticks & i64::MAX as u64, frequency);
+            }
+        }
+    }
+
+    #[test]
+    fn wait_tracking_uses_sampled_time_and_preserves_boundaries() {
+        let old_monitor = MONITOR.with(|m| m.replace((1, 7)));
+        let old_wait = WAIT.with(|w| w.replace((0, 0, 0, 0, 0)));
+        wait_step(100);
+        assert_eq!(WAIT.with(Cell::get), (100, 100, 1, 7, 1));
+        wait_step(2_099); // A gap strictly below 2 ms continues the same wait.
+        assert_eq!(WAIT.with(Cell::get), (100, 2_099, 1, 7, 2));
+        wait_step(4_099); // Exactly 2 ms starts another wait.
+        assert_eq!(WAIT.with(Cell::get), (4_099, 4_099, 1, 7, 1));
+        MONITOR.with(|m| m.set((2, 7)));
+        wait_step(4_100);
+        assert_eq!(WAIT.with(Cell::get), (4_100, 4_100, 2, 7, 1));
+        MONITOR.with(|m| m.set((2, 8)));
+        wait_step(4_101);
+        assert_eq!(WAIT.with(Cell::get), (4_101, 4_101, 2, 8, 1));
+        wait_step(4_100); // Keep the existing saturating treatment of a backwards sample.
+        assert_eq!(WAIT.with(Cell::get), (4_101, 4_100, 2, 8, 2));
+        MONITOR.with(|m| m.set(old_monitor));
+        WAIT.with(|w| w.set(old_wait));
+    }
+
+    #[test]
+    fn monitor_wait_emulation_preserves_saved_context() {
+        #[repr(align(16))]
+        struct Saved(std::mem::MaybeUninit<CONTEXT>);
+
+        let old_monitor = MONITOR.with(|m| m.replace((0, 0)));
+        let old_wait = WAIT.with(|w| w.replace((0, 0, 0, 0, 0)));
+        let old_code = CODE.with(|c| c.replace([(0, 0); 8]));
+        let watched = AtomicU64::new(0x1234_5678_9abc_def0);
+        for opcode in [0xfa, 0xfb] {
+            let mut code = [0xccu8; 16];
+            code[..3].copy_from_slice(&[0x0f, 0x01, opcode]);
+            let mut saved = Saved(std::mem::MaybeUninit::uninit());
+            let context = saved.0.as_mut_ptr();
+            let size = size_of::<CONTEXT>();
+            // SAFETY: CONTEXT contains integers and their arrays/unions, so every bit pattern
+            // is valid. Initialize all storage, including padding, and never move a typed
+            // CONTEXT value. Each temporary mutable reference ends before a byte snapshot.
+            // The decoder reads our live code; MONITORX/MWAITX do not write watched memory.
+            unsafe {
+                std::ptr::write_bytes(context.cast::<u8>(), 0xa5, size);
+                (*context).Rip = code.as_ptr() as u64;
+                (*context).Rax = std::ptr::from_ref(&watched) as u64;
+                let mut expected = std::slice::from_raw_parts(context.cast::<u8>(), size).to_vec();
+                let rip = std::mem::offset_of!(CONTEXT, Rip);
+                expected[rip..rip + 8].copy_from_slice(&((*context).Rip + 3).to_ne_bytes());
+                assert_eq!(emulate(&mut *context), CONTINUE_EXECUTION);
+                assert_eq!(
+                    std::slice::from_raw_parts(context.cast::<u8>(), size),
+                    expected,
+                    "opcode {opcode:#x}: only the saved instruction pointer may change"
+                );
+            }
+            assert_eq!(watched.load(Relaxed), 0x1234_5678_9abc_def0);
+        }
+        MONITOR.with(|m| m.set(old_monitor));
+        WAIT.with(|w| w.set(old_wait));
+        CODE.with(|c| c.set(old_code));
+    }
+
+    const WARNING_KINDS: [ConsoleOnly; 10] = [
+        ConsoleOnly::Clwb,
+        ConsoleOnly::Clzero,
+        ConsoleOnly::ClzeroLoop { end_reg: 1 },
+        ConsoleOnly::ClzeroStep { ptr_reg: 2, end_reg: 3 },
+        ConsoleOnly::Rdpru,
+        ConsoleOnly::Monitorx,
+        ConsoleOnly::Mwaitx,
+        ConsoleOnly::Rdpid(0),
+        ConsoleOnly::Extrq { dst: 0, src: None, len: 8, idx: 16 },
+        ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 8, idx: 16 },
+    ];
+
+    #[test]
+    fn instruction_warnings_are_once_per_kind_not_per_operand() {
+        let seen = AtomicU16::new(0);
+        assert!(!first_observation(&seen, ConsoleOnly::Ud2));
+        for instruction in WARNING_KINDS {
+            assert!(first_observation(&seen, instruction), "{instruction:?}");
+            assert!(!first_observation(&seen, instruction), "{instruction:?}");
+        }
+        for instruction in [
+            ConsoleOnly::ClzeroLoop { end_reg: 15 },
+            ConsoleOnly::ClzeroStep { ptr_reg: 10, end_reg: 11 },
+            ConsoleOnly::Rdpid(15),
+            ConsoleOnly::Extrq { dst: 15, src: Some(14), len: 0, idx: 0 },
+            ConsoleOnly::Insertq { dst: 15, src: 14, reg: true, len: 0, idx: 0 },
+            ConsoleOnly::Ud2,
+        ] {
+            assert!(!first_observation(&seen, instruction), "{instruction:?}");
+        }
+    }
+
+    #[test]
+    fn concurrent_instruction_observers_claim_each_warning_once() {
+        let seen = AtomicU16::new(0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| {
+                    let mut claimed = [0; WARNING_KINDS.len()];
+                    for (count, instruction) in claimed.iter_mut().zip(WARNING_KINDS) {
+                        start.wait();
+                        for _ in 0..128 {
+                            *count += u32::from(first_observation(&seen, instruction));
+                        }
+                    }
+                    claimed
+                }))
+                .collect();
+            let mut total = [0; WARNING_KINDS.len()];
+            for worker in workers {
+                for (total, claimed) in total.iter_mut().zip(worker.join().unwrap()) {
+                    *total += claimed;
+                }
+            }
+            assert_eq!(total, [1; WARNING_KINDS.len()]);
+        });
+    }
+
+    /// Synthetic wait hints through the real vectored exception handler, with no game data.
+    /// Run this test alone on a CPU without MONITORX, in release mode, on both revisions:
+    /// `cargo test -p leonida-loader --release benchmark_monitor_wait_exceptions`,
+    /// followed by `-- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "manual CPU performance measurement; run alone on a CPU without MONITORX"]
+    fn benchmark_monitor_wait_exceptions() {
+        // The extended feature bit reports MONITORX/MWAITX.
+        let native_wait = std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+            && std::arch::x86_64::__cpuid(0x8000_0001).ecx & (1 << 29) != 0;
+        if native_wait {
+            eprintln!("skipped: this CPU supports MONITORX/MWAITX without emulation");
+            return;
+        }
+        crate::report_crashes();
+        let mut frequency = 0i64;
+        // SAFETY: a valid out pointer for the current performance-counter frequency.
+        let available = unsafe {
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
+        };
+        assert!(available != 0 && frequency > 0, "QPC frequency must be available");
+        eprintln!("wait exceptions: QPC frequency={frequency} Hz");
+        const WARMUP: u64 = 20_000;
+        const PAIRS: u64 = 500_000;
+        for threads in [1, 2, 4] {
+            let start = std::sync::Barrier::new(threads);
+            let before = EMULATED.load(Relaxed);
+            let elapsed = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads).map(|_| scope.spawn(|| {
+                    let watched = AtomicU64::new(0);
+                    let pair = || {
+                        // SAFETY: the monitor address is ours and stays alive; the registered
+                        // handler emulates these unsupported wait hints without changing it.
+                        unsafe {
+                            std::arch::asm!(
+                                ".byte 0x0f, 0x01, 0xfa",
+                                ".byte 0x0f, 0x01, 0xfb",
+                                in("rax") std::ptr::from_ref(&watched),
+                                in("ecx") 0,
+                                in("edx") 0,
+                                in("rsi") 1u64,
+                                options(nostack),
+                            );
+                        }
+                    };
+                    for _ in 0..WARMUP {
+                        pair();
+                    }
+                    start.wait();
+                    let began = std::time::Instant::now();
+                    for _ in 0..PAIRS {
+                        pair();
+                    }
+                    let elapsed = began.elapsed();
+                    assert_eq!(watched.load(Relaxed), 0);
+                    elapsed
+                })).collect();
+                workers.into_iter().map(|worker| worker.join().unwrap()).max().unwrap()
+            });
+            assert_eq!(EMULATED.load(Relaxed) - before, 2 * (WARMUP + PAIRS) * threads as u64);
+            let exceptions = 2 * PAIRS * threads as u64;
+            eprintln!(
+                "wait exceptions: threads={threads} count={exceptions} \
+                 elapsed={elapsed:?} ns/exception={:.1}",
+                elapsed.as_nanos() as f64 / exceptions as f64,
+            );
+        }
+    }
 
     /// What the title's loop leaves, run line by line as the processor would: the lines it
     /// zeroed and the registers (rax, ptr) at the end, from the state at its first `clzero`.

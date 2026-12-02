@@ -162,13 +162,19 @@ fn build(
     wide: bool,
     descriptor: Descriptor,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
-    let native = native(&program(wide, descriptor));
+    build_compute_shader(&native(&program(wide, descriptor)))
+}
+
+/// `native`, a compute program, translated (the tests' own way: no container).
+pub(super) fn build_compute_shader(
+    native: &NativeProgram,
+) -> Result<(HostShader, resource::Resources), ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let io = io::raise(&p, &native).expect("io::raise");
+    let io = io::raise(&p, native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
-        native: &native,
+        native,
         p: &p,
         st: &st,
         io: &io,
@@ -182,6 +188,7 @@ fn build(
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
+        image_bindings: lowered.image_bindings,
         samplers: lowered.samplers,
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
@@ -295,6 +302,12 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     let ids2 = [8, bvh::NONE, 24, 0x1fff_fffc];
     box_nodes.push((s.add(nodes::box32(ids2, around), 32), 5));
     box_nodes.push((s.add(nodes::box16(ids2, around), 16), 4));
+    // A child that is not there with inverted infinite bounds (the title's
+    // builder leaves such slots): every ray "enters" it at minus infinity.
+    let mut empty = lined;
+    empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
+    box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
     // Random boxes.
     for n in 0..6 {
         let boxes: [[f32; 6]; 4] = std::array::from_fn(|_| {
@@ -656,6 +669,123 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
     }
+}
+
+/// Sets [`super::bvh_miss`] for this thread until dropped.
+struct Miss;
+
+impl Miss {
+    fn set(on: bool) -> Self {
+        super::BVH_MISS_FOR_TESTS.set(Some(on));
+        Self
+    }
+}
+
+impl Drop for Miss {
+    fn drop(&mut self) {
+        super::BVH_MISS_FOR_TESTS.set(None);
+    }
+}
+
+#[test]
+fn the_miss_switch_is_opt_in_and_off_with_the_builder_switch() {
+    let s = std::ffi::OsStr::new;
+    assert!(!super::bvh_miss_of(None, None));
+    assert!(!super::bvh_miss_of(Some(s("0")), None));
+    assert!(super::bvh_miss_of(Some(s("1")), None));
+    assert!(super::bvh_miss_of(Some(s("1")), Some(s("0"))));
+    assert!(!super::bvh_miss_of(Some(s("1")), Some(s("1"))));
+}
+
+/// With `LEONIDA_BVH_MISS=1` a node test over title memory takes neither the
+/// directory of title memory nor the list of pages to fetch: it reads no node.
+/// With the switch off the program is the one the default lowering makes.
+#[test]
+fn a_node_test_that_misses_every_node_reads_no_node_memory() {
+    for wide in [true, false] {
+        let (plain, _) = build(wide, WHOLE).expect("lowers");
+        let off = {
+            let _miss = Miss::set(false);
+            build(wide, WHOLE).expect("lowers with the switch off").0
+        };
+        assert!(off == plain, "wide {wide}: the switch off changed the program");
+        assert!(off.root_srvs.contains(&super::SLOT_MEMORY));
+        assert!(off.root_uavs.contains(&super::SLOT_FAULTS));
+        let _miss = Miss::set(true);
+        for descriptor in [WHOLE, Descriptor::Table] {
+            let (on, res) = build(wide, descriptor).expect("lowers with the switch on");
+            assert_eq!(res.bvh.len(), 1);
+            assert!(!on.root_srvs.contains(&super::SLOT_MEMORY), "wide {wide}");
+            assert!(!on.root_uavs.contains(&super::SLOT_FAULTS), "wide {wide}");
+        }
+    }
+}
+
+/// With `LEONIDA_BVH_MISS=1` every thread that runs the node test gets the
+/// miss of its node's kind whatever the node holds (no child for a box, the
+/// triangle miss for any other node), and the others keep their registers.
+/// Over title memory the run has no stand-in and no directory: none is read.
+#[test]
+fn a_node_test_that_misses_every_node_misses_on_the_card() {
+    let _miss = Miss::set(true);
+    let (scene, batches) = scene();
+    let forms = [
+        (true, Descriptor::Table, u64::from(NODES)),
+        (false, Descriptor::Table, u64::from(NODES)),
+        (true, WHOLE, BASE + u64::from(NODES)),
+        (false, WHOLE, 0),
+    ];
+    let shaders: Vec<HostShader> = forms
+        .iter()
+        .map(|&(wide, descriptor, _)| build(wide, descriptor).expect("lowers").0)
+        .collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (&(wide, _, pointers), shader) in forms.iter().zip(&shaders) {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            for (b, batch) in batches.iter().enumerate() {
+                let data = buffer(&scene, batch, pointers);
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..THREADS as usize {
+                    let want = match batch.get(t) {
+                        Some(Some((_, kind, _))) if kind & 6 == 4 => [bvh::NONE; 4],
+                        Some(Some(_)) => bvh::MISS.map(f32::to_bits),
+                        _ => BEFORE,
+                    };
+                    let got = &out[0][4 * t..4 * t + 4];
+                    assert_eq!(got, want, "{label}, wide {wide}, batch {b} thread {t}");
+                }
+            }
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
 }
 
 #[test]

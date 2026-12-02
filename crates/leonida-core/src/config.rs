@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::policy::ensure_outside_repo;
+use crate::graphics::{self, Adapter, Environment, GraphicsSettings, Plan};
+use crate::policy::{ensure_outside_repo, is_within};
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -24,6 +25,8 @@ pub struct Config {
     pub test_titles: Vec<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
+    /// Graphics overrides applied before the host device or title starts.
+    pub graphics: GraphicsSettings,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +34,8 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    graphics: GraphicsSettings,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,7 +73,10 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        parsed.graphics.validate()?;
+        let mut config = Self::resolve(parsed.paths, source, |k| std::env::var_os(k))?;
+        config.graphics = parsed.graphics;
+        Ok(config)
     }
 
     fn resolve(
@@ -89,13 +97,27 @@ impl Config {
         let data_dir = env_path("LEONIDA_DATA_DIR")
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
+        if is_within(&data_dir, &cache_dir)? {
+            anyhow::bail!(
+                "data_dir ({}) must not be the cache_dir ({}) or inside it: the cache may be \
+                 deleted at any time",
+                data_dir.display(),
+                cache_dir.display()
+            );
+        }
         Ok(Config {
             game_dir: env_path("LEONIDA_GAME_DIR").or(file.game_dir),
             cache_dir,
             data_dir,
             test_titles,
             source,
+            graphics: GraphicsSettings::default(),
         })
+    }
+
+    /// Resolves graphics settings without changing the process environment.
+    pub fn graphics_plan(&self, gpu: Option<Adapter>, env: &Environment) -> Result<Plan> {
+        graphics::load(&self.graphics, self.source.as_deref(), gpu, env)
     }
 
     /// The game directory, or a helpful error if it is not configured.
@@ -119,6 +141,7 @@ impl Config {
         let new = with_game_dir(&text, game_dir)?;
         let parsed: FileConfig =
             toml::from_str(&new).with_context(|| format!("updating {}", path.display()))?;
+        parsed.graphics.validate()?;
         anyhow::ensure!(
             parsed.paths.game_dir.as_deref() == Some(game_dir),
             "updating {}: the game folder did not read back",
@@ -148,12 +171,18 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/leonida/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
+    Ok(user_dir()?.join(name))
+}
+
+/// `%LOCALAPPDATA%/leonida` (elsewhere the XDG or home cache), whatever
+/// `LEONIDA_DATA_DIR` or leonida.toml say.
+pub fn user_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set LEONIDA_CACHE_DIR and LEONIDA_DATA_DIR")?;
-    Ok(base.join("leonida").join(name))
+    Ok(base.join("leonida"))
 }
 
 /// The config file: `LEONIDA_CONFIG`, else `./leonida.toml`.
@@ -302,6 +331,25 @@ mod tests {
     }
 
     #[test]
+    fn game_dir_save_preserves_graphics_and_comments() {
+        let graphics =
+            "[graphics]\n# Keep the user's choice.\nprofiles = ['none']\ncard_windows_mb = 2\n";
+        for text in [
+            format!("[paths]\ngame_dir = 'old'\n\n{graphics}"),
+            format!("{graphics}\n[paths]\ngame_dir = 'old'\n"),
+            graphics.to_owned(),
+        ] {
+            let new = with_game_dir(&text, Path::new("new")).unwrap();
+            assert!(new.contains(graphics));
+            let parsed: FileConfig = toml::from_str(&new).unwrap();
+            assert_eq!(parsed.paths.game_dir, Some(PathBuf::from("new")));
+            assert_eq!(parsed.graphics.card_windows_mb, Some(2));
+            assert_eq!(parsed.graphics.profiles, Some(vec!["none".into()]));
+            parsed.graphics.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn cache_inside_repo_is_refused() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
         let cfg = Config {
@@ -319,5 +367,37 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    fn resolve_dirs(cache: &Path, data: &Path) -> Result<Config> {
+        let file = FilePaths {
+            cache_dir: Some(cache.to_path_buf()),
+            data_dir: Some(data.to_path_buf()),
+            ..Default::default()
+        };
+        Config::resolve(file, None, |_| None)
+    }
+
+    #[test]
+    fn data_dir_equal_to_cache_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(resolve_dirs(tmp.path(), tmp.path()).is_err());
+    }
+
+    #[test]
+    fn data_dir_inside_cache_dir_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        assert!(resolve_dirs(&cache, &cache.join("data")).is_err());
+        assert!(resolve_dirs(&cache, &cache.join("a/../data")).is_err());
+    }
+
+    #[test]
+    fn sibling_with_similar_prefix_and_cache_inside_data_are_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        assert!(resolve_dirs(&cache, &tmp.path().join("cache-old")).is_ok());
+        let data = tmp.path().join("data");
+        assert!(resolve_dirs(&data.join("cache"), &data).is_ok());
     }
 }

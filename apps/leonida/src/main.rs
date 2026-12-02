@@ -4,29 +4,60 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod find;
+mod graphics;
 mod inspect;
+#[cfg(windows)]
+mod mfg;
+#[cfg(windows)]
+mod offer;
+mod play;
 mod run;
 mod shader;
 mod translate;
+#[cfg(windows)]
+mod upscaler_path;
+#[cfg(windows)]
+mod x_fsr;
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+
+/// The build number the Release workflow sets (`git rev-list --count` of
+/// the commit), or `local` for a build made anywhere else.
+const BUILD: &str = match option_env!("RELEASE_BUILD_NUMBER") {
+    Some(n) if !n.is_empty() => n,
+    _ => "local",
+};
+
+/// The commit the Release workflow built, or `local`.
+const COMMIT: &str = match option_env!("RELEASE_BUILD_COMMIT") {
+    Some(c) if !c.is_empty() => c,
+    _ => "local",
+};
 
 #[derive(Parser)]
 #[command(
     name = "leonida",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on Windows. Without a command, in a console \
+             (as when leonida.exe is double-clicked), it asks what it needs and starts the game."
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print this program's version, release build number and commit as
+    /// `key=value` lines (`local` for a build not made by the Release
+    /// workflow). The launcher compares the build number with the newest
+    /// release.
+    Version,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -115,11 +146,34 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Check DLSS on this PC without the title: Streamline loads (from the
+    /// folder scripts\get-nvidia-dlss.ps1 fills, or LEONIDA_STREAMLINE_DIR)
+    /// and says whether this graphics card supports DLSS and DLSS Frame
+    /// Generation. Mode from LEONIDA_DLSS (quality if unset).
+    DlssCheck {
+        /// The output size DLSS upscales to.
+        #[arg(long, default_value = "3840x2160", value_parser = parse_size)]
+        output: [u32; 2],
+        /// Also make the host device and run DLSS on stand-in textures.
+        #[arg(long)]
+        device: bool,
+        /// Also present for three seconds in a window with frame generation
+        /// on (implies --device).
+        #[arg(long)]
+        present: bool,
+    },
     /// Show the resolved configuration and check it.
     Config {
         /// First save this folder as the game folder in leonida.toml.
         #[arg(long)]
         game_dir: Option<PathBuf>,
+        /// Print the effective graphics settings as JSON, without running a title.
+        #[arg(long, conflicts_with = "game_dir")]
+        graphics: bool,
+        /// Print the switches a player may touch as JSON (name, label, help,
+        /// group, values, default, live), for the launcher.
+        #[arg(long, conflicts_with_all = ["game_dir", "graphics"])]
+        switches_json: bool,
     },
 }
 
@@ -142,8 +196,20 @@ fn main() -> Result<()> {
     if leonida_hle::modules::audio::capture::child() {
         return Ok(());
     }
-    let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = Cli::parse().command else {
+        if std::io::stdin().is_terminal() {
+            play::run();
+        }
+        // A script or a launcher has nobody to answer the questions or watch
+        // the game: print the usage instead.
+        let _ = Cli::command().print_help();
+        std::process::exit(2);
+    };
+    match command {
+        Command::Version => {
+            print!("{}", version_text());
+            Ok(())
+        }
         Command::Inspect {
             file,
             imports,
@@ -168,6 +234,7 @@ fn main() -> Result<()> {
             jobs,
             warm,
         } => {
+            graphics::initialize(&leonida_core::Config::load()?)?;
             // The warm-up keys its translations on the same host facts a run
             // gets from the device; the switches below still override them.
             if warm.is_some() && !leonida_hle::modules::d3d12x::probe_translation_host() {
@@ -200,15 +267,64 @@ fn main() -> Result<()> {
             };
             run::run(&exe, unimplemented, strict, execute, console)
         }
-        Command::Config { game_dir } => {
+        Command::DlssCheck { output, device, present } => {
+            dlss_check(output, device || present, present)
+        }
+        Command::Config {
+            game_dir,
+            graphics,
+            switches_json,
+        } => {
+            if switches_json {
+                let file = leonida_core::settings::path().ok();
+                println!("{}", leonida_core::switches::to_json(file.as_deref())?);
+                return Ok(());
+            }
+            if graphics {
+                let plan = graphics::plan(&leonida_core::Config::load()?)?;
+                println!("{}", plan.to_json()?);
+                return Ok(());
+            }
             if let Some(dir) = game_dir {
                 check_game_dir(&dir)?;
-                let saved = leonida_core::Config::save_game_dir(&dir)?;
-                println!("game folder saved to {}", saved.display());
+                save_game_dir(&dir)?;
             }
             show_config()
         }
     }
+}
+
+/// `WIDTHxHEIGHT`, both above zero.
+fn parse_size(text: &str) -> Result<[u32; 2], String> {
+    let wrong = || format!("{text}: expected WIDTHxHEIGHT, e.g. 3840x2160");
+    let (w, h) = text.split_once(['x', 'X']).ok_or_else(wrong)?;
+    let size = [w.trim().parse().map_err(|_| wrong())?, h.trim().parse().map_err(|_| wrong())?];
+    if size.contains(&0) {
+        return Err(wrong());
+    }
+    Ok(size)
+}
+
+#[cfg(windows)]
+fn dlss_check(output: [u32; 2], device: bool, present: bool) -> Result<()> {
+    use leonida_hle::streamline;
+    let cfg = leonida_core::Config::load()?;
+    graphics::initialize(&cfg)?;
+    streamline::set_data_dir(&cfg.data_dir);
+    let asked = streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    leonida_core::ensure_outside_repo(&asked.dir)?;
+    if let Some(log) = &asked.log_dir {
+        leonida_core::ensure_outside_repo(log)?;
+    }
+    for line in streamline::check(output, device, present) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn dlss_check(_: [u32; 2], _: bool, _: bool) -> Result<()> {
+    anyhow::bail!("DLSS needs Windows")
 }
 
 /// The executable the game folder's MicrosoftGame.config names. With no
@@ -229,15 +345,44 @@ fn default_exe() -> Result<PathBuf> {
         .with_context(|| format!("reading {}", manifest.display()))?;
     let name = manifest_exe(&text)
         .with_context(|| format!("{} names no executable", manifest.display()))?;
-    Ok(dir.join(name))
+    title_exe(&dir, name, std::env::var_os("LEONIDA_GAME_DIR").is_some())
+}
+
+/// `name` in the game folder `dir`, checked before it is read: a folder whose
+/// copy or unpacking stopped part way, or whose program an antivirus took,
+/// has the manifest but not the program, and Windows' own words for that
+/// ("os error 2") tell a player nothing. `from_env`: the folder came from
+/// `LEONIDA_GAME_DIR`, which the launcher always sets and which beats what
+/// `config --game-dir` saves, so that command would change nothing.
+fn title_exe(dir: &Path, name: &str, from_env: bool) -> Result<PathBuf> {
+    let exe = dir.join(name);
+    let other = if from_env {
+        "pick it in the launcher (or change LEONIDA_GAME_DIR, which names this one)"
+    } else {
+        "run: leonida.exe config --game-dir \"<folder>\""
+    };
+    anyhow::ensure!(
+        exe.is_file(),
+        "the game folder {} is missing the game's program, {name}, so the copy of the game is \
+         incomplete. Copy or unpack the whole game folder again. If your antivirus removed \
+         the file, restore it from the antivirus's quarantine. To use another folder, {other}",
+        dir.display()
+    );
+    Ok(exe)
 }
 
 /// Asks for the game folder until one with a MicrosoftGame.config is given,
 /// then saves it.
 fn ask_game_dir() -> Result<PathBuf> {
-    use std::io::{BufRead, Write};
     println!("No game folder is set. Enter the folder of your copy of the game");
     println!("(the one with MicrosoftGame.config in it):");
+    read_game_dir()
+}
+
+/// Reads folders until one with a MicrosoftGame.config is given, then saves
+/// it.
+fn read_game_dir() -> Result<PathBuf> {
+    use std::io::{BufRead, Write};
     loop {
         print!("> ");
         std::io::stdout().flush()?;
@@ -253,9 +398,24 @@ fn ask_game_dir() -> Result<PathBuf> {
             println!("{e:#}, try again:");
             continue;
         }
-        let saved = leonida_core::Config::save_game_dir(&dir)?;
-        println!("game folder saved to {}", saved.display());
+        save_game_dir(&dir)?;
         return Ok(dir);
+    }
+}
+
+/// Saves `dir` to the config file, and remembers it.
+fn save_game_dir(dir: &Path) -> Result<()> {
+    let saved = leonida_core::Config::save_game_dir(dir)?;
+    println!("game folder saved to {}", saved.display());
+    remember_game_dir(dir);
+    Ok(())
+}
+
+/// Remembers `dir` for later builds, whose leonida.exe is unpacked to another
+/// folder.
+fn remember_game_dir(dir: &Path) {
+    if let Err(e) = find::remember(dir) {
+        println!("WARNING: a later build will not know this folder ({e:#})");
     }
 }
 
@@ -289,6 +449,14 @@ fn manifest_exe(manifest: &str) -> Option<&str> {
         return (!name.is_empty()).then_some(name);
     }
     None
+}
+
+/// What `leonida version` prints.
+fn version_text() -> String {
+    format!(
+        "version={}\nbuild={BUILD}\ncommit={COMMIT}\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn show_config() -> Result<()> {
@@ -339,7 +507,52 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use super::manifest_exe;
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command, manifest_exe, parse_size, title_exe, version_text};
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_arguments_is_no_command() {
+        let cli = Cli::try_parse_from(["leonida"]).unwrap();
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn version_is_a_command() {
+        let cli = Cli::try_parse_from(["leonida", "version"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Version)));
+        let cli = Cli::try_parse_from(["leonida", "run", "--execute"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Run { execute: true, .. })
+        ));
+    }
+
+    #[test]
+    fn version_text_is_three_key_value_lines() {
+        let text = version_text();
+        let keys: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|kv| kv.0)
+            .collect();
+        assert_eq!(keys, ["version", "build", "commit"]);
+        assert!(text.lines().all(|l| !l.ends_with('=')), "{text}");
+    }
+
+    #[test]
+    fn dlss_check_sizes() {
+        assert_eq!(parse_size("3840x2160"), Ok([3840, 2160]));
+        assert_eq!(parse_size("2560X1440"), Ok([2560, 1440]));
+        for wrong in ["", "3840", "0x2160", "3840x", "ax b"] {
+            assert!(parse_size(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn manifest_exe_is_the_first_executable() {
@@ -350,5 +563,22 @@ mod tests {
         assert_eq!(manifest_exe("<Executable
   OverrideName=\"x\"
   Name=\"a.exe\"/>"), Some("a.exe"));
+    }
+
+    #[test]
+    fn a_missing_program_says_the_copy_is_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let message = format!("{:#}", title_exe(temp.path(), "title.exe", false).unwrap_err());
+        assert!(message.contains("title.exe"), "{message}");
+        assert!(message.contains("incomplete"), "{message}");
+        assert!(message.contains("--game-dir"), "{message}");
+        let message = format!("{:#}", title_exe(temp.path(), "title.exe", true).unwrap_err());
+        assert!(message.contains("launcher"), "{message}");
+        assert!(!message.contains("--game-dir"), "{message}");
+        std::fs::write(temp.path().join("title.exe"), b"").unwrap();
+        assert_eq!(
+            title_exe(temp.path(), "title.exe", true).unwrap(),
+            temp.path().join("title.exe")
+        );
     }
 }
