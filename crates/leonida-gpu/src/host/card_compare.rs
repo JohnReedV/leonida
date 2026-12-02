@@ -230,6 +230,13 @@ fn list_pipe(host: &Host) -> Option<&'static ListPipe> {
     .as_ref()
 }
 
+/// Pre-compiles the batched card-compare compute pass during loading.
+pub(super) fn prewarm(host: &Host) {
+    if batch_on() {
+        let _ = list_pipe(host);
+    }
+}
+
 /// Upload buffer holding packed `[piece, (out_dword << 2) | mode]` entries for
 /// one submission's `sync` or `check` batched compares.
 pub(super) struct Table {

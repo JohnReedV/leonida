@@ -349,6 +349,26 @@ fn finish(jobs: Vec<Arc<Job>>) {
     crate::descriptor::host::flip_now();
 }
 
+/// Waits for any in-flight copy-queue upload of `resource` to finish and queue
+/// its slot flips. Returns `true` if one was waited for.
+pub(crate) fn wait_for(resource: This) -> bool {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    if copy.ahead.load(std::sync::atomic::Ordering::Acquire) != PENDING {
+        return false;
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let started = std::time::Instant::now();
+    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 2000 {
+        way = LANDED
+            .wait_timeout(way, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
+}
+
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {

@@ -272,6 +272,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            super::recycle_unused(inner.back as This);
             held(&BACKS).push(inner.back);
         }
     }
@@ -287,20 +288,24 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A list of ours, closed (without a `HostList` until `RESET` acquires one on
+/// the worker thread).
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_back(kind)).cast_const().cast()
 }
 
 fn start() {
-    let threads = std::env::var("LEONIDA_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default_threads = (std::thread::available_parallelism().map_or(8, |n| n.get()) / 2).clamp(8, 12);
+    let threads = std::env::var("LEONIDA_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("leonida-list");

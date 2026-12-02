@@ -35,8 +35,9 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
@@ -273,6 +274,39 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
+#[derive(Default, Clone, Copy)]
+struct PageBuildHasher;
+
+struct PageHasher(u64);
+
+impl BuildHasher for PageBuildHasher {
+    type Hasher = PageHasher;
+    fn build_hasher(&self) -> Self::Hasher {
+        PageHasher(0)
+    }
+}
+
+impl Hasher for PageHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
@@ -280,7 +314,7 @@ struct Views {
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    pages: HashMap<(usize, u64), Vec<usize>, PageBuildHasher>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
@@ -292,12 +326,14 @@ struct Views {
 
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    views: BTreeMap::new(),
-    pages: BTreeMap::new(),
-    pages_twice: 0,
-    sections: Vec::new(),
-    whole: Vec::new(),
+static VIEWS: std::sync::LazyLock<std::sync::RwLock<Views>> = std::sync::LazyLock::new(|| {
+    std::sync::RwLock::new(Views {
+        views: BTreeMap::new(),
+        pages: HashMap::with_hasher(PageBuildHasher),
+        pages_twice: 0,
+        sections: Vec::new(),
+        whole: Vec::new(),
+    })
 });
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
@@ -497,6 +533,28 @@ pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// Individual runtime section views overlapping `[at, at + len)`, in address
+/// order, clipped to the range without merging adjacent views. Each returned
+/// `(address, bytes)` lies inside a single OS `MapViewOfFile` allocation so
+/// `VirtualProtect` never fails by crossing view boundaries.
+pub(crate) fn shown_views(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    if at >= end {
+        return Vec::new();
+    }
+    let v = views();
+    let first = v.views.range(..=at).next_back();
+    let rest = v.views.range(at.saturating_add(1)..end);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (&base, view) in first.into_iter().chain(rest) {
+        let (from, to) = (base.max(at), base.saturating_add(view.0).min(end));
+        if from < to {
+            out.push((from, to - from));
+        }
+    }
+    out
 }
 
 /// How the views cover `[at, at + len)`.
@@ -1571,5 +1629,26 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn shown_views_preserves_adjacent_view_boundaries() {
+        let base = 0x7_9000_0000usize;
+        title_memory_view(base, 2 * K64, 91, 0);
+        title_memory_view(base + 2 * K64, K64, 91, 2 * K64 as u64);
+        title_memory_view(base + 4 * K64, K64, 91, 4 * K64 as u64);
+        assert_eq!(
+            shown_runs(base, 5 * K64),
+            vec![(base, 3 * K64), (base + 4 * K64, K64)]
+        );
+        assert_eq!(
+            shown_views(base, 5 * K64),
+            vec![(base, 2 * K64), (base + 2 * K64, K64), (base + 4 * K64, K64)]
+        );
+        assert_eq!(
+            shown_views(base + K64, 2 * K64),
+            vec![(base + K64, K64), (base + 2 * K64, K64)]
+        );
+        views_gone(base, 5 * K64);
     }
 }

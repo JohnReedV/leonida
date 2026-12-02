@@ -173,6 +173,27 @@ thread_local! {
 /// that picks its sources by index: whatever was not on the card then was
 /// baked as nothing, once, for the run. On the console a texture is there
 /// when its bytes are.
+/// Tracks graphics draws per frame so lightweight 2D loading/transition frames
+/// (`< 64` draws, sleeping ~25 ms/frame for the 30 fps cap) can spend idle
+/// frame headroom draining pending texture uploads instead of falling behind
+/// before 3D gameplay starts.
+static DRAWS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static DRAWS_THIS_FRAME: AtomicU64 = AtomicU64::new(0);
+static DRAWS_PREV_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn note_graphics_draw() {
+    let f = crate::frame::current();
+    if DRAWS_FRAME.load(Ordering::Relaxed) != f && DRAWS_FRAME.swap(f, Ordering::Relaxed) != f {
+        DRAWS_PREV_FRAME.store(DRAWS_THIS_FRAME.swap(1, Ordering::Relaxed), Ordering::Relaxed);
+    } else {
+        DRAWS_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn light_frame() -> bool {
+    DRAWS_PREV_FRAME.load(Ordering::Relaxed) < 64
+}
+
 fn early_budgets() -> (u64, u64) {
     static MS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -196,6 +217,22 @@ fn early_budgets() -> (u64, u64) {
 fn bake_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_BAKE_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// Whether decoration bake draws prepare only the texture slots referenced by
+/// the draw's constants and pixel-stage buffers (`LEONIDA_BAKE_TARGETED=0`:
+/// run the full global heap pass and GPU drain before every bake).
+fn bake_targeted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_BAKE_TARGETED").is_none_or(|v| v != "0"))
+}
+
+/// Whether [`State::bring_bake_sources_for`] inspects and synchronously
+/// uploads a bake draw's referenced texture slots (`LEONIDA_BAKE_SOURCES=0`:
+/// off).
+fn bake_sources_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_BAKE_SOURCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether a texture found changed with nothing to tell of it is looked at
@@ -2005,6 +2042,10 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         list.begin_command();
+        if !compute {
+            note_graphics_draw();
+        }
+        let is_bake = !compute && self.is_bake_draw(p);
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -2095,7 +2136,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let prev_baking = is_bake.then(|| crate::texture::BAKING.replace(true));
             let made = self.tables(list, &t.tables, compute);
+            if let Some(prev) = prev_baking {
+                crate::texture::BAKING.set(prev);
+            }
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2698,7 +2743,12 @@ impl State {
                         {
                             let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
+                            let prev_picking = (!was_staged && crate::texture::BAKING.get())
+                                .then(|| crate::texture::PICKING.replace(Some(u64::MAX)));
                             readable(list, sampled.kind, &view);
+                            if let Some(prev) = prev_picking {
+                                crate::texture::PICKING.set(prev);
+                            }
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
                             if !was_staged {
                                 crate::texture::unstage(resource);
@@ -2743,11 +2793,15 @@ impl State {
     /// and structurally detects depth-less 4+ MRT square atlas bakes
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
-    fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
+    fn is_known_bake_shader(&self, p: &HostPipeline) -> bool {
+        p.stages.iter().any(|s| {
             let h = s.shader.hash.as_str();
             BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
+        })
+    }
+
+    fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+        if self.is_known_bake_shader(p) {
             return true;
         }
         self.depth == 0
@@ -2789,6 +2843,7 @@ impl State {
             crate::descriptor::view(table + u64::from(dwords) * 4)
         };
         let mut words = Vec::new();
+        let known_layout = self.is_known_bake_shader(p);
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
@@ -2801,7 +2856,26 @@ impl State {
                 };
                 let from = words.len();
                 read(address, u64::from(size), &mut words);
-                range = bake_record_range(&words[from..]).or(range);
+                if known_layout {
+                    range = bake_record_range(&words[from..]).or(range);
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Descriptor && u.kind == ResourceType::Cbv) {
+                let Some(&Root::View(address)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                if address == 0 {
+                    continue;
+                }
+                let size = crate::shadow::extent(address)
+                    .map(|(start, len)| (start + len).saturating_sub(address))
+                    .unwrap_or(4096)
+                    .min(4096);
+                let from = words.len();
+                read(address, size, &mut words);
+                if known_layout {
+                    range = bake_record_range(&words[from..]).or(range);
+                }
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
                 if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
@@ -2820,6 +2894,26 @@ impl State {
                 else {
                     continue;
                 };
+                let stride = u64::from(u.stride);
+                match range {
+                    Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
+                        let at = u64::from(first) * stride;
+                        read(address + at, u64::from(end - first) * stride, &mut words);
+                    }
+                    _ => read(address, len, &mut words),
+                }
+            }
+            for u in t.used.iter().filter(|u| u.root == RootType::Descriptor && u.kind == ResourceType::Srv) {
+                let Some(&Root::View(address)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let Some((start, buf_len)) = (address != 0).then(|| crate::shadow::extent(address)).flatten() else {
+                    continue;
+                };
+                let len = (start + buf_len).saturating_sub(address);
+                if len == 0 {
+                    continue;
+                }
                 let stride = u64::from(u.stride);
                 match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
@@ -2864,13 +2958,24 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         sync: &mut BakeSync,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("LEONIDA_BAKE_SOURCES").is_none_or(|v| v != "0")) {
+        if !bake_sources_on() {
             return None;
         }
+        let sources = self.bake_sources(p, heap);
+        Some(self.bring_bake_sources_for(&sources, list, heap, host, sync))
+    }
+
+    fn bring_bake_sources_for(
+        &self,
+        sources: &[u32],
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        sync: &mut BakeSync,
+    ) -> [u64; BAKE_SOURCE_COUNTS] {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in sources {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -2890,6 +2995,13 @@ impl State {
                     n[6] += 1;
                     continue;
                 }
+                if host.texture_view_pending_remake(address) {
+                    crate::host::settle_for_fence();
+                    host.texture_views_remade();
+                }
+            }
+            if crate::texture::ahead::wait_for(resource) {
+                host.texture_slots_flip();
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
@@ -2940,7 +3052,12 @@ impl State {
             let was_staged = crate::texture::is_staged(resource);
             let _ = crate::residency::take_staging_deferred();
             crate::texture::UPLOAD_STAGED.set(false);
+            let prev_picking = (!was_staged && crate::texture::BAKING.get())
+                .then(|| crate::texture::PICKING.replace(Some(u64::MAX)));
             readable(list, ResourceType::Srv, &view);
+            if let Some(prev) = prev_picking {
+                crate::texture::PICKING.set(prev);
+            }
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
@@ -2963,7 +3080,7 @@ impl State {
             }
             sync.publish.push((index, handle, key));
         }
-        Some(n)
+        n
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -2982,15 +3099,16 @@ impl State {
         }
         let is_bake = bake_ms > 0 && self.is_bake_draw(p);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
+        if is_bake {
+            if BAKE_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                BAKED_MS.store(0, Ordering::Relaxed);
+            }
+        } else if early_ms == 0 || FRAME.swap(frame, Ordering::Relaxed) == frame {
             return;
         }
         let Some(heap) = self
@@ -3007,6 +3125,13 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            // Compute the bake draw's referenced texture slots lock-free before
+            // taking `BAKE_UPLOAD`. When non-empty (normal case), prepare only
+            // those exact slots synchronously without draining unrelated GPU
+            // work or scanning the global texture queue.
+            let targeted = (bake_targeted() && bake_sources_on())
+                .then(|| self.bake_sources(p, heap))
+                .filter(|s| !s.is_empty());
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
             let gpu = crate::host::host();
             if bake_slot.is_none()
@@ -3021,6 +3146,29 @@ impl State {
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
+                if let Some(sources) = targeted {
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                    let n = self.bring_bake_sources_for(&sources, bake_list, heap, host, &mut sync);
+                    note_bake_sources(frame, n);
+                    crate::texture::BAKING.set(false);
+                    if bake_list.has_recorded_work() {
+                        bake_list.close();
+                        gpu.execute_sync_internal(bake_list);
+                        bake_list.reset();
+                    } else if !sync.publish.is_empty() {
+                        crate::host::settle_for_fence();
+                    }
+                    for (index, handle, key) in sync.publish {
+                        let _ = host.publish_uploaded_slot(index, handle, key);
+                    }
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                    drop(sync.keep);
+                    BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    return;
+                }
+                let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
@@ -3076,6 +3224,7 @@ impl State {
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
+            let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
             crate::texture::BAKING.set(exact);
             self.flush_for_bake(list, host, None);
             crate::texture::BAKING.set(false);
@@ -3098,11 +3247,8 @@ impl State {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
             return;
         }
-        let budget = if first && early_ms > 0 {
-            (early_ms, 64 << 20)
-        } else {
-            return;
-        };
+        let light = light_frame();
+        let budget = if light { (early_ms.max(24), 256 << 20) } else { (early_ms, 64 << 20) };
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
         let _ = self.heap_textures(list, heap, host, None);
@@ -3262,6 +3408,25 @@ impl State {
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let frame_pass = !required && !baking && sync.is_none();
+        let texspk_cap = if frame_pass {
+            texspk_pass_ms().map(|cap| if light_frame() { cap.max(24) } else { cap })
+        } else {
+            None
+        };
+        if let Some(cap) = texspk_cap {
+            if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+            }
+            if pass_span_left(std::time::Duration::MAX, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed)).is_zero() {
+                before(1, || {
+                    host.texture_views_remade();
+                    host.texture_slots_flip();
+                });
+                return false;
+            }
+        }
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -3289,7 +3454,6 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -3378,15 +3542,9 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `LEONIDA_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let frame_pass = !required && !baking && sync.is_none();
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
-                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
-                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
-                }
-                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
-            }
-            _ => span,
+        let span = match texspk_cap {
+            Some(cap) => pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed)),
+            None => span,
         };
         let began = std::time::Instant::now();
         HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);

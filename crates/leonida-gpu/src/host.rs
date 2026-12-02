@@ -798,14 +798,104 @@ pub(crate) fn host_made() -> Option<&'static Host> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
-            None
+    let made = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(host) = made {
+        prewarm_pools(host);
+    }
+    made
+}
+
+/// Spawns a one-shot background thread to pre-populate the host list, prelude,
+/// and card-sync command-list pools while the title is still in its loading
+/// screens (`LEONIDA_PREWARM_LISTS=0`: off).
+fn prewarm_pools(host: &'static Host) {
+    if cfg!(test) {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if std::env::var_os("LEONIDA_PREWARM_LISTS").is_some_and(|v| v == "0") {
+            return;
         }
-    })
-    .as_ref()
+        let _ = std::thread::Builder::new()
+            .name("leonida-list-prewarm".into())
+            .spawn(move || {
+                // Let initial device/shader-cache setup finish undisturbed.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                // Pre-compile internal compute passes and pool card-steps scratch
+                // buffers before world entry so Opening Second 1 pays zero
+                // shader-compilation or UAV-allocation stalls on the submitting thread.
+                send::prewarm(host);
+                card_compare::prewarm(host);
+                card_steps::prewarm(host, 16);
+                crate::list::prewarm(host, 768);
+                if prelude_pool() {
+                    let goal = 256usize.min(PRELUDES_KEPT);
+                    for i in 0..goal {
+                        if PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len() >= goal {
+                            break;
+                        }
+                        let Some(prelude) = host.make_prelude() else {
+                            break;
+                        };
+                        let now = now_ms();
+                        let mut pool = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+                        if pool.len() >= goal {
+                            drop(pool);
+                            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        pool.push((prelude, now));
+                        drop(pool);
+                        if (i + 1) % 16 == 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                }
+                for target_check in [false, true] {
+                    const CARD_GOAL: usize = 24;
+                    for _ in 0..CARD_GOAL {
+                        let ready = {
+                            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+                            match work.as_ref() {
+                                Some(w) => {
+                                    let len = if target_check { w.check.len() } else { w.sync.len() };
+                                    len >= CARD_GOAL
+                                }
+                                None => true,
+                            }
+                        };
+                        if ready {
+                            break;
+                        }
+                        let Some(prelude) = host.make_prelude() else {
+                            break;
+                        };
+                        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(w) = work.as_mut() {
+                            let vec = if target_check { &mut w.check } else { &mut w.sync };
+                            if vec.len() < CARD_GOAL {
+                                vec.push(prelude);
+                            } else {
+                                PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+                                break;
+                            }
+                        } else {
+                            PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            });
+    });
 }
 
 fn create() -> anyhow::Result<Host> {
@@ -1334,7 +1424,7 @@ impl Drop for HostList {
 }
 
 /// The most preludes [`PRELUDES`] keeps.
-const PRELUDES_KEPT: usize = 256;
+const PRELUDES_KEPT: usize = 384;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5643,14 +5733,18 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-            // Also include deferred and prelude texture ranges so private
-            // write-watched textures share this submission's single write-watch
-            // asking instead of issuing per-texture kernel queries on workers.
+            ranges.extend(spans.iter().filter(|s| s.0.asked_once()).map(|s| (s.1, s.2)));
+            // Also include deferred and prelude texture ranges so watched
+            // textures share this submission's single write-watch/guard asking
+            // instead of issuing per-texture kernel queries on workers. One-shot
+            // textures (`!staging.watches()`) never consult write-watch or guards,
+            // so including them would pointlessly `VirtualProtect` their pages.
             for list in runs {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
-                    if let Step::Texture(staging) = step {
+                    if let Step::Texture(staging) = step
+                        && staging.watches()
+                    {
                         let (at, len) = staging.memory();
                         if len > 0 {
                             ranges.push((at, at.saturating_add(len)));
@@ -5658,9 +5752,12 @@ impl Host {
                     }
                 }
                 for upload in &deferred.prelude_uploads {
-                    let (at, len) = upload.staging().memory();
-                    if len > 0 {
-                        ranges.push((at, at.saturating_add(len)));
+                    let staging = upload.staging();
+                    if staging.watches() {
+                        let (at, len) = staging.memory();
+                        if len > 0 {
+                            ranges.push((at, at.saturating_add(len)));
+                        }
                     }
                 }
             }
@@ -6913,91 +7010,105 @@ impl HostList {
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            if !twins.is_empty() {
+                for u in twins.values() {
+                    let real = u.twin.behind.load(Ordering::Relaxed);
+                    let mut behind = [real & 1 != 0, real & 2 != 0];
+                    for side in [0, 1] {
+                        if u.needs[side] && behind[side] {
+                            syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                            behind = [false; 2];
+                        }
+                    }
+                    let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                    let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                    u.twin.behind.store(left, Ordering::Relaxed);
                 }
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
         }
-        drop(twins);
+        if states.is_empty() && syncs.is_empty() && uploads.is_empty() && !buffer_states::on() {
+            return None;
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
         let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+        let mut aliasing = Vec::new();
+        let mut barriers = Vec::with_capacity(states.len());
+        if syncs.is_empty() && uploads.is_empty() {
+            barriers.extend(states.values().filter_map(|(first, last, copy)| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
+        } else {
+            let mut copying = std::collections::HashMap::with_capacity(syncs.len() * 2 + uploads.len());
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, state);
+                    if real != state {
+                        to_copy.push(transition(
                             &texture.texture,
-                            host_state(state),
                             host_state(real),
+                            host_state(state),
                         ));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(
+                                &texture.texture,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        // The uploads decided at submission: each host copy to the copy
-        // destination state, and from there to the state the list starts
-        // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            // A texture cut from a block may lie where another did: what the
-            // card holds of that one is done with before the first upload
-            // into this one.
-            if crate::pool::on() && *first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
-            }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
-                if !states.contains_key(&key) {
-                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+            // The uploads decided at submission: each host copy to the copy
+            // destination state, and from there to the state the list starts
+            // with (back to its real state if the list does not use it).
+            for (upload, first_upload) in uploads {
+                let copy = &upload.copy;
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                // A texture cut from a block may lie where another did: what the
+                // card holds of that one is done with before the first upload
+                // into this one.
+                if crate::pool::on() && *first_upload {
+                    aliasing.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                // SAFETY: a borrowed pointer the barrier never releases.
+                                pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                            }),
+                        },
+                    });
                 }
+                let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if real != COPY_DEST {
+                    to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                    }
+                }
+                copying.insert(key, COPY_DEST);
             }
-            copying.insert(key, COPY_DEST);
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
         barriers.extend(self.buffers_first());
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
@@ -7637,10 +7748,13 @@ impl HostList {
     /// submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
     fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
-        let waiting = self.deferred().prelude_uploads.clone();
-        if waiting.is_empty() {
-            return Vec::new();
-        }
+        let waiting = {
+            let deferred = self.deferred();
+            if deferred.prelude_uploads.is_empty() {
+                return Vec::new();
+            }
+            deferred.prelude_uploads.clone()
+        };
         batch.refresh_textures();
         waiting
             .into_iter()
@@ -8995,19 +9109,32 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// [`read_into`] directly from host-mapped memory (skipping soft-view lookup).
+pub(crate) fn read_plain_into(src: *const u8, dst: &mut [u8]) -> bool {
+    read_plain(src, dst.as_mut_ptr(), dst.len())
+}
+
 /// Reads what is there of the `dst.len()` bytes of title memory at `src`,
 /// zeros for the rest; returns how many bytes were there. Safe while the
 /// runtime remaps title memory (the kernel, or a copy that takes the fault,
 /// reads). What the runtime's record says is mapped is read in one go each,
 /// and by pieces where that fails; memory it has no record of by pieces.
 pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
-    dst.fill(0);
     let (start, len) = (src as usize, dst.len());
-    let mut got = 0;
-    let mut runs = crate::inplace::shown_runs(start, len);
-    if runs.is_empty() {
-        runs.push((start, len));
+    if len == 0 {
+        return 0;
     }
+    let mut runs = crate::inplace::shown_runs(start, len);
+    if runs.is_empty() || (runs.len() == 1 && runs[0] == (start, len)) {
+        if read_into(src, dst) {
+            return len;
+        }
+        if runs.is_empty() {
+            runs.push((start, len));
+        }
+    }
+    dst.fill(0);
+    let mut got = 0;
     for (at, n) in runs {
         let piece = &mut dst[at - start..at - start + n];
         if read_into(at as *const u8, piece) {
@@ -9039,27 +9166,42 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
     // Views the runtime keeps in its books alone (`LEONIDA_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
+    // Visiting the range in one call takes the soft-view map lock once for the
+    // whole range instead of once per 64 KiB view.
     if let Some(soft) = crate::watch::soft() {
-        let mut done = 0;
-        while done < len {
-            let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
-            let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
-            if !from_pages && n != 0 && !read_plain(at, to, n) {
-                // (Mapped so between the question and the read: once more.)
-                (from_pages, n) = (soft.read)(at as usize, to, len - done);
-                if !from_pages {
-                    return false;
+        let mut ok = true;
+        let base = src as usize;
+        (soft.visit)(base, len, &mut |addr, ptr, n| {
+            let to = dst.wrapping_add(addr - base);
+            if !ptr.is_null() {
+                // SAFETY: `ptr` points to `n` committed bytes from the section
+                // window held alive across this callback, and `to` has `n`
+                // writable bytes inside `dst`.
+                unsafe { std::ptr::copy_nonoverlapping(ptr, to, n) };
+                true
+            } else if read_plain(addr as *const u8, to, n) {
+                true
+            } else {
+                // (Mapped as a soft view between the lookup and the read: once more.)
+                let mut done = 0;
+                while done < n {
+                    let (from_pages, step) = (soft.read)(addr + done, to.wrapping_add(done), n - done);
+                    if !from_pages || step == 0 {
+                        ok = false;
+                        return false;
+                    }
+                    done += step;
                 }
+                true
             }
-            if n == 0 {
-                return false;
-            }
-            done += n;
-        }
-        return true;
+        });
+        return ok;
     }
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)

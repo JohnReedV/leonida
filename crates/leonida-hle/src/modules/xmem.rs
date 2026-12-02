@@ -2643,6 +2643,7 @@ fn use_soft_views() {
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
+        visit: soft_visit,
     });
 }
 
@@ -3013,6 +3014,87 @@ fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// For the GPU side (`leonida_gpu::SoftViews::visit`): walks `[at, at + len)`
+/// under a single `LAZY` read lock, passing each soft view's committed
+/// [`Section::window`] backing pointer directly (without copying) and null for
+/// any non-soft gaps. Avoids heap allocation when 0 or 1 soft view overlaps.
+fn soft_visit(at: usize, len: usize, visit: &mut dyn FnMut(usize, *const u8, usize) -> bool) {
+    if len == 0 {
+        return;
+    }
+    if !maybe_lazy(at, len) {
+        let _ = visit(at, std::ptr::null(), len);
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut single: Option<(usize, usize, Slice)> = None;
+    let mut many: Vec<(usize, usize, Slice)> = Vec::new();
+    {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let first = lazy.range(..=at).next_back().filter(|(base, view)| **base + view.0 > at);
+        let rest = lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+        for (&base, (size, slice)) in first.into_iter().chain(rest) {
+            let item = (base, *size, slice.clone());
+            if single.is_none() && many.is_empty() {
+                single = Some(item);
+            } else {
+                if let Some(first_item) = single.take() {
+                    many.push(first_item);
+                }
+                many.push(item);
+            }
+        }
+    }
+    if single.is_none() && many.is_empty() {
+        let _ = visit(at, std::ptr::null(), len);
+        return;
+    }
+    let mut cur = at;
+    let mut step = |base: usize, size: usize, slice: Slice| -> bool {
+        let from = base.max(cur);
+        let to = base.saturating_add(size).min(end);
+        if from > cur && !visit(cur, std::ptr::null(), from - cur) {
+            cur = end;
+            return false;
+        }
+        if from < to {
+            let n = to - from;
+            let (first_page, within) = ((from - base) / PAGE, (from - base) % PAGE);
+            let ptr = match slice.section.window(slice.index + first_page, (within + n).div_ceil(PAGE)) {
+                Some(window) => (window + within) as *const u8,
+                None => {
+                    materialize_for(from, n, Touch::Asked);
+                    std::ptr::null()
+                }
+            };
+            if !ptr.is_null() {
+                count(Soft::Reads, 1);
+                count(Soft::ReadBytes, n as u64);
+            }
+            if !visit(from, ptr, n) {
+                cur = end;
+                return false;
+            }
+            cur = to;
+        }
+        true
+    };
+    if let Some((base, size, slice)) = single {
+        if !step(base, size, slice) {
+            return;
+        }
+    } else {
+        for (base, size, slice) in many {
+            if !step(base, size, slice) {
+                return;
+            }
+        }
+    }
+    if cur < end {
+        let _ = visit(cur, std::ptr::null(), end - cur);
+    }
 }
 
 /// What made a view in our books alone a view of the host's.

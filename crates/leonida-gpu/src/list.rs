@@ -307,7 +307,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `LEONIDA_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
@@ -390,6 +390,89 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Pre-populates [`IDLE`] with up to `target` fresh host lists on a background
+/// thread during loading so the first frames of world entry do not pay for
+/// creating hundreds of command allocators and lists on the submitting thread.
+#[cfg(windows)]
+pub(crate) fn prewarm(host: &crate::host::Host, target: usize) {
+    if !pools() {
+        return;
+    }
+    let goal = target.min(IDLE_MOST.0);
+    for i in 0..goal {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= goal {
+            break;
+        }
+        let Ok(list) = host.new_list() else {
+            break;
+        };
+        let now = crate::host::now_ms();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() >= goal {
+            break;
+        }
+        idle.0.push(Idle(list, 0, now));
+        drop(idle);
+        if (i + 1) % 16 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Resets and returns one finished host list to [`IDLE`] if under cap.
+#[cfg(windows)]
+fn recycle_host(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        // Its submission has run: its prelude serves another list.
+        host.give_prelude();
+        return;
+    }
+    // As the title's reset does: what the list kept for its commands
+    // goes, its allocators stay.
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        let now = crate::host::now_ms();
+        idle.0.push(Idle(host, bytes, now));
+        idle.1 += bytes;
+        // With `LEONIDA_ALLOCATOR_TRIM=1` (memory stack by skornuta,
+        // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
+        // frames did not need for that long are destroyed, with their
+        // allocators. Their submissions have run, as every idle list's.
+        if let Some(secs) = idle_trim() {
+            let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
+            let gone: Vec<Idle> = idle.0.drain(..n).collect();
+            idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+            TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            drop(idle);
+            drop(gone);
+        }
+    }
+}
+
+/// Returns any unsubmitted host list still held by an abandoned thin back list
+/// directly to [`IDLE`] so `thin::BACKS` never hoards unused host lists.
+#[cfg(windows)]
+pub(super) fn recycle_unused(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: an abandoned thin back list owned exclusively by `Recording::drop`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.earlier.clear();
+    list.gate.clear();
+    list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+    if let Some(host) = list.host.take() {
+        host.close_if_left_open();
+        recycle_host(host);
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
@@ -406,33 +489,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            // Its submission has run: its prelude serves another list.
-            host.give_prelude();
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            let now = crate::host::now_ms();
-            idle.0.push(Idle(host, bytes, now));
-            idle.1 += bytes;
-            // With `LEONIDA_ALLOCATOR_TRIM=1` (memory stack by skornuta,
-            // skornuta/victory-memory-stack 57fb136, GPL-3.0): lists the
-            // frames did not need for that long are destroyed, with their
-            // allocators. Their submissions have run, as every idle list's.
-            if let Some(secs) = idle_trim() {
-                let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
-                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
-                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                drop(idle);
-                drop(gone);
-            }
-        }
+        recycle_host(host);
     }
 }
 
@@ -525,6 +582,20 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    detach_parts_inner(lists, true)
+}
+
+/// As [`detach_parts`], for `LEONIDA_THIN=1` back lists: leaves `list.host`
+/// empty (`None`) instead of taking a fresh `HostList` on the submitting
+/// thread, so `thin::BACKS` never hoards idle host lists and thin workers
+/// acquire an already-open list from [`IDLE`] during `RESET`.
+#[cfg(windows)]
+pub(crate) fn detach_parts_thin(lists: &[This]) -> Parts {
+    detach_parts_inner(lists, false)
+}
+
+#[cfg(windows)]
+fn detach_parts_inner(lists: &[This], replace_host: bool) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -545,20 +616,29 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        let host = if replace_host {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is a
+            // reset, which finds it so (or wants it closed).
+            fresh.leave_open();
+            let Some(host) = list.host.replace(fresh) else {
+                continue;
+            };
+            // (Submitted again without a reset: it runs closed, empty.)
+            host.close_if_left_open();
+            host
+        } else {
+            let Some(host) = list.host.take() else {
+                continue;
+            };
+            host.close_if_left_open();
+            host
         };
-        // (Submitted again without a reset: it runs closed, empty.)
-        host.close_if_left_open();
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -609,6 +689,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    detach_inner(lists, true)
+}
+
+/// As [`detach`], for `LEONIDA_THIN=1` back lists (leaves `list.host = None`).
+#[cfg(windows)]
+pub(crate) fn detach_thin(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    detach_inner(lists, false)
+}
+
+#[cfg(windows)]
+fn detach_inner(lists: &[This], replace_host: bool) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -619,21 +710,30 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
-                continue;
+            let host = if replace_host {
+                let Some(fresh) = fresh_list() else {
+                    continue;
+                };
+                // A new host list is open; the title's next call on its list is a
+                // reset, which finds it so (or wants it closed).
+                fresh.leave_open();
+                let Some(host) = (*list).host.replace(fresh) else {
+                    continue;
+                };
+                // (Submitted again without a reset: it runs closed, empty.)
+                host.close_if_left_open();
+                host
+            } else {
+                let Some(host) = (*list).host.take() else {
+                    continue;
+                };
+                host.close_if_left_open();
+                host
             };
-            // (Submitted again without a reset: it runs closed, empty.)
-            host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
@@ -730,8 +830,20 @@ fn new_list(
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
+    boxed_with(kind, pipeline, thin, !thin)
+}
+
+/// A backing list for `LEONIDA_THIN=1` translation workers: uses the normal
+/// recording vtable, but starts with `host: None` so `HostList` is taken from
+/// [`IDLE`] on the worker thread at `RESET` instead of sitting idle in `BACKS`.
+#[cfg(windows)]
+fn boxed_back(kind: u32) -> Box<List> {
+    boxed_with(kind, std::ptr::null(), false, false)
+}
+
+fn boxed_with(kind: u32, pipeline: This, thin: bool, with_host: bool) -> Box<List> {
     #[cfg(not(windows))]
-    let _ = thin;
+    let _ = (thin, with_host);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -752,13 +864,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: with_host.then(fresh_list).flatten(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -825,17 +931,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
-        // SAFETY: the title passes one of our lists, and neither records
+        // SAFETY: the title passes one of our lists (or a thin worker resets a
+        // detached `back` list whose `host` is `None`), and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.is_none() {
+            // Fresh list from `IDLE` is already open and reset: skip `host.reset()`.
+            list.host = fresh_list();
+            if list.host.is_some() {
+                list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+            }
+        } else if let Some(host) = list.host.as_ref() {
+            host.reset();
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+        }
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;

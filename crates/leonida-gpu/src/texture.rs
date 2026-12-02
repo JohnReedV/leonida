@@ -112,9 +112,16 @@ struct Last {
     hot_until: u64,
 }
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
+/// Frames a guarded texture is hashed at every check after the hash found a
+/// change the guard had not seen.
 const HOT_FRAMES: u64 = 64;
+
+/// Frames a newly created guarded texture is hashed at every check on first
+/// creation so animated textures written through another view (video rings,
+/// loading screens) are caught on their first updates without hashing static
+/// world textures for 64 consecutive frames. Once a blind change is detected,
+/// [`HOT_FRAMES`] keeps the texture hot.
+const START_HOT_FRAMES: u64 = 4;
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -711,52 +718,237 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+const DIGEST_K: [u64; 8] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+    0xeb44_acca_b455_d165,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+];
+
+#[inline(always)]
+fn digest_fold(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    p as u64 ^ (p >> 64) as u64
+}
+
+#[inline(always)]
+fn digest_step(lanes: &mut [u64; 4], block: &[u8; 64]) {
+    for (i, lane) in lanes.iter_mut().enumerate() {
+        let a = u64::from_le_bytes(block[16 * i..16 * i + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(block[16 * i + 8..16 * i + 16].try_into().unwrap());
+        // (What went in is added again: a product with a factor of zero
+        // forgets neither the lane nor the block.)
+        *lane = digest_fold(a ^ DIGEST_K[4 + i], b ^ *lane)
+            .wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41))
+            ^ b;
+    }
+}
+
+/// Streaming builder for [`digest`]: produces the exact same 128-bit digest
+/// without copying scattered soft views or zero-filling unmapped holes into a
+/// contiguous buffer first.
+struct DigestHasher {
+    lanes: [u64; 4],
+    tail: [u8; 64],
+    tail_len: usize,
+    total: u64,
+}
+
+impl DigestHasher {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            lanes: [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]],
+            tail: [0; 64],
+            tail_len: 0,
+            total: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        if self.tail_len != 0 {
+            let take = (64 - self.tail_len).min(bytes.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len == 64 {
+                digest_step(&mut self.lanes, &self.tail);
+                self.tail_len = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(64);
+        for chunk in &mut chunks {
+            digest_step(&mut self.lanes, chunk.try_into().unwrap_or(&[0; 64]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    fn update_zeros(&mut self, mut len: usize) {
+        const ZEROS: [u8; 64] = [0; 64];
+        if len == 0 {
+            return;
+        }
+        self.total += len as u64;
+        if self.tail_len != 0 {
+            let take = (64 - self.tail_len).min(len);
+            self.tail[self.tail_len..self.tail_len + take].fill(0);
+            self.tail_len += take;
+            len -= take;
+            if self.tail_len == 64 {
+                digest_step(&mut self.lanes, &self.tail);
+                self.tail_len = 0;
+            }
+        }
+        while len >= 64 {
+            digest_step(&mut self.lanes, &ZEROS);
+            len -= 64;
+        }
+        if len != 0 {
+            self.tail[..len].fill(0);
+            self.tail_len = len;
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> Digest {
+        self.tail[self.tail_len..].fill(0);
+        digest_step(&mut self.lanes, &self.tail);
+        let len = self.total;
+        let low = digest_fold(self.lanes[0] ^ DIGEST_K[1], self.lanes[1] ^ len)
+            ^ digest_fold(self.lanes[2] ^ DIGEST_K[3], self.lanes[3] ^ DIGEST_K[5]);
+        let high = digest_fold(self.lanes[0].rotate_left(32) ^ DIGEST_K[6], self.lanes[2] ^ len)
+            ^ digest_fold(self.lanes[1].rotate_left(32) ^ DIGEST_K[7], self.lanes[3] ^ DIGEST_K[2]);
+        Digest(u128::from(low) << 64 | u128::from(high))
+    }
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
-    const K: [u64; 8] = [
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-        0x5899_65cc_7537_4cc3,
-        0x1d8e_4e27_c47d_124f,
-        0xeb44_acca_b455_d165,
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-    ];
-    let fold = |a: u64, b: u64| {
-        let p = u128::from(a) * u128::from(b);
-        p as u64 ^ (p >> 64) as u64
-    };
-    let word = |b: &[u8]| {
-        let mut w = [0; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
-    let mut step = |block: &[u8; 64]| {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let a = word(&block[16 * i..16 * i + 8]);
-            let b = word(&block[16 * i + 8..16 * i + 16]);
-            // (What went in is added again: a product with a factor of zero
-            // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
-        }
-    };
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
-        step(block.try_into().unwrap_or(&[0; 64]));
+    let mut hasher = DigestHasher::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
+/// Streams `[at, at + len)` into [`DigestHasher`] directly from soft views'
+/// backing pages or mapped host views (treating unmapped holes as zero bytes),
+/// returning `(digest, mapped_bytes_read)`.
+///
+/// `holding_reading` must be `true` only while the caller holds
+/// [`crate::watch::title_memory_reading`] (or `_now`), ensuring mapped views
+/// cannot be unmapped or converted to soft views during direct reads.
+fn digest_window(at: *const u8, len: usize, holding_reading: bool) -> (Digest, usize) {
+    let mut hasher = DigestHasher::new();
+    if len == 0 {
+        return (hasher.finish(), 0);
     }
-    let rest = blocks.remainder();
-    let mut last = [0u8; 64];
-    last[..rest.len()].copy_from_slice(rest);
-    step(&last);
-    let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    let mut got = 0usize;
+    let has_soft = crate::watch::soft().is_some();
+    let hash_safe_chunks = |hasher: &mut DigestHasher, start: usize, bytes: usize| -> usize {
+        const CHUNK: usize = 64 << 10;
+        const PAGE: usize = 4 << 10;
+        let read_chunk = |addr: usize, dst: &mut [u8]| -> bool {
+            if has_soft {
+                crate::host::read_plain_into(addr as *const u8, dst) || crate::host::read_into(addr as *const u8, dst)
+            } else {
+                crate::host::read_into(addr as *const u8, dst)
+            }
+        };
+        let mut read_got = 0usize;
+        with_read(bytes.min(CHUNK), |buf| {
+            let mut off = 0usize;
+            while off < bytes {
+                let addr = start + off;
+                let take = (bytes - off).min(CHUNK - (addr & (CHUNK - 1))).min(buf.len());
+                let piece = &mut buf[..take];
+                if read_chunk(addr, piece) {
+                    hasher.update(piece);
+                    read_got += take;
+                } else {
+                    let mut sub = 0usize;
+                    while sub < take {
+                        let p_at = addr + sub;
+                        let p_take = (take - sub).min(PAGE - (p_at & (PAGE - 1)));
+                        let p_buf = &mut piece[..p_take];
+                        if read_chunk(p_at, p_buf) {
+                            hasher.update(p_buf);
+                            read_got += p_take;
+                        } else {
+                            hasher.update_zeros(p_take);
+                        }
+                        sub += p_take;
+                    }
+                }
+                off += take;
+            }
+        });
+        read_got
+    };
+    let hash_non_soft = |hasher: &mut DigestHasher, got: &mut usize, addr: usize, bytes: usize| {
+        if by_views() {
+            let runs = crate::inplace::shown_runs(addr, bytes);
+            if !runs.is_empty() {
+                let mut cur = addr;
+                for (run_at, run_len) in runs {
+                    if run_at > cur {
+                        hasher.update_zeros(run_at - cur);
+                    }
+                    if holding_reading && !through_copy() {
+                        if !has_soft {
+                            crate::watch::materialize(run_at, run_len);
+                        }
+                        // SAFETY: `[run_at, run_at + run_len)` is a mapped view
+                        // not in `LAZY` and cannot be unmapped while
+                        // `holding_reading` is held.
+                        let slice = unsafe { std::slice::from_raw_parts(run_at as *const u8, run_len) };
+                        hasher.update(slice);
+                        *got += run_len;
+                    } else {
+                        *got += hash_safe_chunks(hasher, run_at, run_len);
+                    }
+                    cur = run_at + run_len;
+                }
+                if cur < addr + bytes {
+                    hasher.update_zeros(addr + bytes - cur);
+                }
+                return;
+            }
+            if crate::watch::in_placeholder(addr, bytes) {
+                hasher.update_zeros(bytes);
+                return;
+            }
+        }
+        *got += hash_safe_chunks(hasher, addr, bytes);
+    };
+    if has_soft {
+        crate::watch::soft_visit(at as usize, len, &mut |addr, ptr, n| {
+            if !ptr.is_null() {
+                // SAFETY: `soft_visit` holds the backing section alive and its
+                // section window guarantees `n` committed bytes at `ptr`.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, n) };
+                hasher.update(slice);
+                got += n;
+            } else {
+                hash_non_soft(&mut hasher, &mut got, addr, n);
+            }
+            true
+        });
+    } else {
+        hash_non_soft(&mut hasher, &mut got, at as usize, len);
+    }
+    (hasher.finish(), got)
 }
 
 /// See [`digest`].
@@ -950,7 +1142,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         // A texture picked by index has no staging buffer after this
         // upload: its slots are made due again by the texture pass.
         if waiting {
+            *noted.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
             crate::descriptor::host::levels_waiting(staging.memory as u64);
+        } else {
+            noted.note_held();
         }
     });
 }
@@ -1095,7 +1290,10 @@ impl PreludeUpload {
                 // A texture picked by index has no staging buffer after this
                 // upload: its slots are made due again by the texture pass.
                 if waiting {
+                    *self.staging.holds.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     crate::descriptor::host::levels_waiting(self.staging.memory as u64);
+                } else {
+                    self.staging.note_held();
                 }
             }
             None => self.staging.note_held(),
@@ -1466,6 +1664,12 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether this staging buffer uses write-watch or view-memory guards
+    /// (false for one-shot staging buffers created for a single upload).
+    pub(crate) fn watches(&self) -> bool {
+        !self.once.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {
@@ -1474,10 +1678,22 @@ impl Staging {
     }
 
     /// The host copy holds what the staging buffer was filled from
-    /// ([`unchanged`]).
+    /// ([`unchanged`]). For on-demand tiled textures, only note the held
+    /// digest when no neighboring texture truncated the uploaded mip range,
+    /// recording the lowest actually-uploaded level.
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        let held = if self.on_demand {
+            let [first_viewed, limit] = self.judged();
+            if first_viewed <= u64::from(self.first) && limit == u64::MAX {
+                hash.map(|hash| (self.first, hash))
+            } else {
+                None
+            }
+        } else {
+            hash.map(|hash| (self.first, hash))
+        };
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = held;
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -1533,6 +1749,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                last.hash = Some(digest(read));
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1563,10 +1780,11 @@ impl Staging {
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+            // A texture starts hot briefly: one written through another view
+            // from its first frames on (video ring, loading screen) changes
+            // within its first few frames and is then promoted to `HOT_FRAMES`.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + START_HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
@@ -1651,9 +1869,27 @@ impl Staging {
         }
         // (A texture with pages in views the runtime keeps in its books
         // alone, `LEONIDA_SOFT_VIEWS`, has no memory to read in place: its
-        // bytes come from the pages, through the copy. `_mapped` is held: no
-        // view becomes one of those before the read in place below is done.)
+        // bytes come from the pages. Hash straight from the section windows
+        // first so unchanged textures skip the full buffer copy; only copy
+        // and detile when the digest actually differs.)
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
+            if !through_copy() {
+                let (hash, _) = digest_window(self.memory, size, true);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                return with_title(self.memory, size, |tiled| {
+                    let hash = digest(tiled);
+                    last.hash = Some(hash);
+                    found_blind(last);
+                    self.detile(tiled);
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                    size
+                });
+            }
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1863,30 +2099,25 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// directly from soft views' backing pages or mapped views when possible,
+/// treating unmapped pages as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     const WINDOW: usize = 16 << 10;
-    thread_local! {
-        static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     let len = len as usize;
+    let _mapped = crate::watch::title_memory_reading_now();
+    let holding = _mapped.is_some();
     let mut print = 0u128;
-    READ.with(|read| {
-        let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
-            read[..bytes].fill(0);
-            crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
-    });
+    let mut take = |from: usize, bytes: usize| {
+        let (d, _) = digest_window((at as usize + from) as *const u8, bytes, holding);
+        print = print.rotate_left(37) ^ d.0;
+    };
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
 }
@@ -1939,12 +2170,9 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
         return false;
     }
     let size = layout.bytes_from(from) as usize;
-    with_read(size, |read| {
-        if crate::host::read_there(memory, read) == 0 {
-            return false;
-        }
-        digest(read) == held
-    })
+    let _mapped = crate::watch::title_memory_reading_now();
+    let (d, got) = digest_window(memory, size, _mapped.is_some());
+    got != 0 && d == held
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -1996,10 +2224,15 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// physical pages where any lies there (as [`mapped_bytes`] asks), else by
 /// asking Windows ([`committed`]).
 fn all_there(at: *const u8, len: usize) -> bool {
-    match by_views().then(|| crate::inplace::shown_bytes(at as usize, len)).flatten() {
-        Some(there) => there >= len as u64,
-        None => committed(at, len),
+    if by_views() {
+        if let Some(there) = crate::inplace::shown_bytes(at as usize, len) {
+            return there >= len as u64;
+        }
+        if crate::watch::in_placeholder(at as usize, len) {
+            return false;
+        }
     }
+    committed(at, len)
 }
 
 /// Whether how much of title memory is mapped is asked of the runtime's
@@ -2069,15 +2302,16 @@ fn by_query() -> bool {
 /// trimmed), and a one-byte read through the kernel says.
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
+static WS_UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{
         ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GetLastError,
     };
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
-    static WS_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
@@ -2136,6 +2370,77 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// Counts committed bytes of `[start, end)` at 64 KiB block granularity,
+/// batching up to 256 blocks per `K32QueryWorkingSetEx` call.
+fn readable_blocks(start: usize, end: usize) -> u64 {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::{
+        ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, GetLastError,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const BLOCK: usize = 64 << 10;
+    const KERNEL_PAGE: usize = 4096;
+    let first_block = start & !(BLOCK - 1);
+    let mut there = 0u64;
+    if WS_UNSUPPORTED.load(Ordering::Relaxed) {
+        let mut byte = [0u8];
+        let mut block = first_block;
+        while block < end {
+            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+            if crate::host::read_into((lo & !(KERNEL_PAGE - 1)) as *const u8, &mut byte) {
+                there += (hi - lo) as u64;
+            }
+            block = block.saturating_add(BLOCK);
+        }
+        return there;
+    }
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let mut spans = [(0usize, 0usize); 256];
+    let mut block = first_block;
+    while block < end {
+        let mut n = 0usize;
+        while block < end && n < info.len() {
+            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
+            info[n].VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
+            spans[n] = (lo, hi);
+            n += 1;
+            block = block.saturating_add(BLOCK);
+        }
+        let asked = if WS_UNSUPPORTED.load(Ordering::Relaxed) {
+            false
+        } else {
+            // SAFETY: `n` entries of the size given; our own process.
+            let ok = unsafe {
+                K32QueryWorkingSetEx(
+                    GetCurrentProcess(),
+                    info.as_mut_ptr().cast(),
+                    (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+                )
+            } != 0;
+            if !ok {
+                // SAFETY: thread-local Win32 error query.
+                let err = unsafe { GetLastError() };
+                if matches!(err, ERROR_CALL_NOT_IMPLEMENTED | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) {
+                    WS_UNSUPPORTED.store(true, Ordering::Relaxed);
+                }
+            }
+            ok
+        };
+        let mut byte = [0u8];
+        for i in 0..n {
+            // SAFETY: plain data the query filled in.
+            let valid = asked && unsafe { info[i].VirtualAttributes.Flags } & 1 != 0;
+            let (lo, hi) = spans[i];
+            if valid || crate::host::read_into((lo & !(KERNEL_PAGE - 1)) as *const u8, &mut byte) {
+                there += (hi - lo) as u64;
+            }
+        }
+    }
+    there
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
@@ -2170,10 +2475,13 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
     // `LEONIDA_MAPPED_BY_VIEWS=0`: the host is asked, as before.
-    if by_views()
-        && let Some(there) = crate::inplace::shown_bytes(start, len)
-    {
-        return there;
+    if by_views() {
+        if let Some(there) = crate::inplace::shown_bytes(start, len) {
+            return there;
+        }
+        if crate::watch::in_placeholder(start, len) {
+            return 0;
+        }
     }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
@@ -2185,25 +2493,12 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
         }
-        // By 64 KiB block, one page asked of each: the title's memory is
-        // mapped in blocks of that size (the console's page), and the
-        // answer is a measure of how much of a texture has arrived, not a
-        // promise that every byte can be read (the upload reads through the
-        // kernel). By page, a texture half there cost a failed kernel read
-        // for each of its missing pages, every frame it stayed due: 1,663
-        // textures "uploaded in part" kept the pass over the heap's views at
-        // 90-160 ms a frame (run 81). `LEONIDA_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
-        return there;
+        // By 64 KiB block, one page asked of each (batched up to 256 blocks per
+        // working-set query): the title's memory is mapped in blocks of that
+        // size (the console's page), and the answer is a measure of how much of
+        // a texture has arrived, not a promise that every byte can be read (the
+        // upload reads through the kernel). `LEONIDA_MAPPED_BY_PAGE=1`: by page.
+        return readable_blocks(start, end);
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
@@ -2843,5 +3138,37 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn streaming_digest_matches_contiguous_digest() {
+        let mut data = vec![0u8; 300];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xff) as u8;
+        }
+        for len in [0usize, 1, 17, 63, 64, 65, 127, 128, 129, 255, 300] {
+            let expected = super::digest(&data[..len]);
+            for step in [1usize, 7, 13, 64, 100] {
+                let mut h = super::DigestHasher::new();
+                for chunk in data[..len].chunks(step) {
+                    h.update(chunk);
+                }
+                assert_eq!(h.finish(), expected, "len={len} step={step}");
+            }
+        }
+        // Mixed non-zero data and zero holes across 64-byte boundaries.
+        let mut with_zeros = vec![0u8; 400];
+        for i in 0..37 {
+            with_zeros[i] = (i as u8).wrapping_mul(19).wrapping_add(3);
+        }
+        for i in 180..260 {
+            with_zeros[i] = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        let mut h = super::DigestHasher::new();
+        h.update(&with_zeros[..37]);
+        h.update_zeros(180 - 37);
+        h.update(&with_zeros[180..260]);
+        h.update_zeros(400 - 260);
+        assert_eq!(h.finish(), super::digest(&with_zeros));
     }
 }

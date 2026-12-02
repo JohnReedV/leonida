@@ -311,14 +311,19 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
-        let began = Instant::now();
-        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
-        let parts = entry.what.unfold();
-        STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    /// Inserts the unfolded `parts` of a previously removed folded entry back
+    /// at its original position in `state.items`.
+    fn insert_unfolded(
+        state: &mut State<W>,
+        number: u64,
+        queue: usize,
+        runs: usize,
+        mark: u64,
+        parts: Vec<W>,
+    ) {
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
+        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
         }
@@ -388,13 +393,17 @@ impl<W: Work> Lane<W> {
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
+            // Detach and unfold outside the line's lock so title threads are
+            // not blocked on `push` / `wait_presents` while host lists are
+            // taken. Its parts go back at `entry.number`, behind everything
+            // before it and before everything after it.
+            let began = Instant::now();
+            let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+            let parts = entry.what.unfold();
+            STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut state = self.lock();
             state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
+            Self::insert_unfolded(&mut state, number, queue, runs, mark, parts);
             drop(state);
             self.moved.notify_all();
             return true;
@@ -413,12 +422,19 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    let began = Instant::now();
+                    let (number, queue, n_runs, mark) =
+                        (next.number, next.queue, usize::from(next.what.runs()), next.mark);
+                    let parts = next.what.unfold();
+                    STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    let mut state = self.lock();
+                    Self::insert_unfolded(&mut state, number, queue, n_runs, mark, parts);
                     continue;
                 }
-                state.items.insert(at, next);
+                let mut state = self.lock();
+                let back = state.items.iter().position(|e| e.number > next.number).unwrap_or(state.items.len());
+                state.items.insert(back, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -514,7 +530,7 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let jobs = jobs_of(queue as This, &lists, true);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -874,7 +890,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         room(before + 1);
         return;
     }
-    let jobs = jobs_of(this, lists);
+    let jobs = jobs_of(this, lists, false);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
@@ -895,7 +911,7 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+fn jobs_of(this: This, lists: &[This], thin: bool) -> Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
@@ -916,11 +932,20 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     });
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
-        let (taken, order) = crate::list::detach(&lists[..first]);
+        let (taken, order) = if thin {
+            crate::list::detach_thin(&lists[..first])
+        } else {
+            crate::list::detach(&lists[..first])
+        };
         jobs.push(Job::Run(queue, taken, order));
     }
     if first < lists.len() {
-        for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+        let parts = if thin {
+            crate::list::detach_parts_thin(&lists[first..])
+        } else {
+            crate::list::detach_parts(&lists[first..])
+        };
+        for (waits, taken, order) in parts {
             jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
             jobs.push(Job::Run(queue, taken, order));
         }

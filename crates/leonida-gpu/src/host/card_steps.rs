@@ -669,9 +669,15 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 /// lie eight to a page, and each was read whole to find out.
 fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     const PAGE: usize = 4096;
+    let plain = !crate::watch::in_placeholder(from, to.saturating_sub(from));
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains_key(&page) || {
-            let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
+            let at = (page * PAGE).max(from) as *const u8;
+            let there = if plain {
+                crate::host::read_plain_into(at, &mut [0])
+            } else {
+                read_into(at, &mut [0])
+            };
             if there {
                 known.insert(page, ());
             }
@@ -1053,6 +1059,46 @@ unsafe impl Send for Own {}
 
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+
+/// Pre-compiles the gather-copy pass and pre-populates [`POOL`] during loading
+/// so the first concurrent flights of world entry do not allocate 4 MiB UAV
+/// scratch buffers, upload tables, or command lists on the submitting thread.
+pub(super) fn prewarm(host: &Host, target: usize) {
+    if stage() == 0 {
+        return;
+    }
+    if batch_gather_on() {
+        let _ = gather_pass(host);
+    }
+    for i in 0..target {
+        if POOL.lock().unwrap_or_else(|e| e.into_inner()).len() >= target {
+            break;
+        }
+        let Some(between) = host.uav_buffer(BETWEEN) else {
+            break;
+        };
+        name(&between, || "copies of title memory on the card".into());
+        let Ok(list) = host.new_list() else {
+            break;
+        };
+        list.leave_open();
+        let mut own = Own {
+            list,
+            between,
+            table: None,
+        };
+        own.ensure_table(host, 4096);
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() >= target {
+            break;
+        }
+        pool.push(own);
+        drop(pool);
+        if (i + 1) % 4 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
@@ -1783,16 +1829,29 @@ mod tests {
         }
         let was = a_bytes.to_vec();
         let own = host.own_list().unwrap();
+        let mut table_cursor = 0usize;
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
+            host,
             true,
             &own.list.list,
             &own.between,
+            None,
+            &mut table_cursor,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(
+            host,
+            false,
+            &own.list.list,
+            &own.between,
+            None,
+            &mut table_cursor,
+            &[(&b, 77, 2048, 7)],
+            &[(&b, 1077, 2048, 7)],
+        );
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();

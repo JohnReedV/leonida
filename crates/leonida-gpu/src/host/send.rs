@@ -197,6 +197,14 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// Pre-compiles the internal scatter and batched-run compute passes on a
+/// background thread so the first world submissions do not stall in `D3DCompile`.
+pub(super) fn prewarm(host: &Host) {
+    if own() {
+        let _ = pass(host);
+    }
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,

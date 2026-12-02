@@ -3484,6 +3484,15 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether this copy should participate in a submission's single
+    /// [`crate::watch::ask_once`] pass (including guarded view copies when
+    /// batched [`crate::watch::guard_once_on`] is active).
+    pub(crate) fn asked_once(&self) -> bool {
+        let watched = self.watched.load(Ordering::Relaxed);
+        watched != NOT_WATCHED
+            && (watched != GUARDED || !crate::watch::light() || crate::watch::guard_once_on())
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -5604,8 +5613,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+/// its copy.
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))
