@@ -1083,7 +1083,8 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
         .expect("the back edge");
     // per lane, the loop's LDS write and read stand where not every lane runs: still 64 lanes,
-    // and the lowering names the loop
+    // and the lowering names the loop (with dual-lane disabled to exercise split-wave widening)
+    let was_dual = lower::dual_lane::TEST_DUAL_LANE.replace(Some(false));
     lower::take_needs();
     let (wave, _) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::new()));
     assert_eq!(wave, Some(64));
@@ -1093,11 +1094,19 @@ fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
     // the back edge taken per console wave: waves of 32, meeting per console wave
     let wide = HashSet::from([back]);
     let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
+    lower::dual_lane::TEST_DUAL_LANE.set(was_dual);
     assert_eq!(wave, Some(32));
     assert!(lower::take_needs().is_empty());
+    // Dual-lane lowering translates the same program straight into wave32 without widening.
+    let was_dual = lower::dual_lane::TEST_DUAL_LANE.replace(Some(true));
+    let (dual_wave, dual_shader) = lower::dual_lane::with_dual_lane(|| lowered_with_wave(&native, &p, &HashSet::new()));
+    lower::dual_lane::TEST_DUAL_LANE.set(was_dual);
+    assert_eq!(dual_wave, Some(32));
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
+        let mut dual_copy = dual_shader.dxil.clone();
+        v.validate(&mut dual_copy).expect("dual-lane DXIL validation failed");
     }
     // the console: each wave's lanes in step, writes before reads
     let console = |s0: u32| {

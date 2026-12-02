@@ -46,6 +46,9 @@ impl CopiedState {
 pub(crate) enum RefreshProbe {
     /// Already known to copy nothing (empty or in-place copy).
     Skip,
+    /// Known not skippable without refreshing (unwatched or overlapping pending
+    /// shader writes), so callers need not re-check `nothing_new`.
+    Dirty,
     /// Whole range `[from, to)` was last copied at `since` (`since != 0`).
     Ranged { from: usize, to: usize, since: u64 },
     /// Needs per-page check or full refresh.
@@ -408,8 +411,9 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, indexed with their title address span
+/// `[start, end)` so `send_copied` upgrades only overlapping copies.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -426,10 +430,12 @@ fn carded(shadow: &Arc<Shadow>) {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
+    let start = shadow.start as usize;
+    let end = (shadow.start + shadow.len) as usize;
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
+    carded.push((start, end, Arc::downgrade(shadow)));
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
+        carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
     }
 }
@@ -452,7 +458,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -868,8 +874,9 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes >= 256 << 10 {
+        let job_size = (bytes / 8).clamp(64 << 10, WIDE_JOB);
+        wide(copy_jobs_sized(copies, job_size));
         return;
     }
     for (src, dst, len) in copies {
@@ -883,9 +890,21 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    if len == 0 {
+        return;
+    }
+    let dst_end = dst.saturating_add(len);
+    let overlapping: Vec<Arc<Shadow>> = {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded
+            .iter()
+            .filter(|&&(start, end, _)| start < dst_end && end > dst)
+            .filter_map(|(_, _, weak)| weak.upgrade())
+            .collect()
+    };
+    for shadow in overlapping {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), dst_end.min(end));
         if from >= to {
             continue;
         }
@@ -899,7 +918,12 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1944,6 +1968,11 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    copy_jobs_sized(copies, WIDE_JOB)
+}
+
+fn copy_jobs_sized(copies: Vec<(usize, usize, usize)>, job_size: usize) -> Vec<Job> {
+    let job_size = job_size.max(1);
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1962,11 +1991,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (job_size - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= job_size {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -4346,12 +4375,12 @@ impl Shadow {
             return RefreshProbe::Skip;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return RefreshProbe::Slow;
+            return RefreshProbe::Dirty;
         }
         if self.has_pending.load(Ordering::Acquire)
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
-            return RefreshProbe::Slow;
+            return RefreshProbe::Dirty;
         }
         let since = self.copied.lock().unwrap_or_else(|e| e.into_inner()).ranged_covering(from, to);
         if since != 0 {
@@ -4492,56 +4521,95 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { copied.ranged_covering(from, to) } else { 0 };
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let (mut runs, mut again_at) = (Vec::new(), Vec::<(usize, u64)>::new());
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let first_page = from / PAGE;
         let last = (to - 1) / PAGE;
-        for page in from / PAGE..=last {
-            let write = match writes.peek() {
-                Some(&&(p, w)) if p == page => {
-                    writes.next();
-                    w
+        if ranged != 0 {
+            // Every page in `[first_page, last]` was already copied at `ranged`
+            // or later (`taken >= ranged > 0`), so only pages present in
+            // `written` can satisfy `write > taken`: O(|written|) instead of
+            // scanning every page of the buffer.
+            let mut run: Option<(usize, usize)> = None;
+            for &(page, write) in written {
+                if page < first_page {
+                    continue;
                 }
-                _ => 0,
-            };
-            let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
-            if taken == 0 || write > taken {
-                // A page only partly in the range is copied in part: it
-                // stays stale for the rest.
-                let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+                if page > last {
+                    break;
                 }
-                // Cut where pages taken before meet pages never taken.
-                let again = taken != 0;
-                if again {
+                let at = &mut copied.pages[page - base];
+                let taken = (*at).max(ranged);
+                if write > taken {
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
                     again_at.push((page, taken));
+                    match run {
+                        Some((first, prev)) if prev + 1 == page => run = Some((first, page)),
+                        Some((first, prev)) => {
+                            runs.push(((first * PAGE).max(from), ((prev + 1) * PAGE).min(to), true));
+                            run = Some((page, page));
+                        }
+                        None => run = Some((page, page)),
+                    }
                 }
-                if let Some((first, known)) = run
-                    && known != again
-                {
+            }
+            if let Some((first, prev)) = run {
+                runs.push(((first * PAGE).max(from), ((prev + 1) * PAGE).min(to), true));
+            }
+        } else {
+            let mut writes = written.iter().peekable();
+            let mut run: Option<(usize, bool)> = None;
+            for page in first_page..=last {
+                let write = match writes.peek() {
+                    Some(&&(p, w)) if p == page => {
+                        writes.next();
+                        w
+                    }
+                    _ => 0,
+                };
+                let at = &mut copied.pages[page - base];
+                let taken = *at;
+                if taken == 0 || write > taken {
+                    // A page only partly in the range is copied in part: it
+                    // stays stale for the rest.
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    // Cut where pages taken before meet pages never taken.
+                    let again = taken != 0;
+                    if again {
+                        again_at.push((page, taken));
+                    }
+                    if let Some((first, known)) = run
+                        && known != again
+                    {
+                        runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                        run = None;
+                    }
+                    run.get_or_insert((page, again));
+                } else if let Some((first, known)) = run.take() {
                     runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
-                    run = None;
                 }
-                run.get_or_insert((page, again));
-            } else if let Some((first, known)) = run.take() {
-                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+            // Cut to the range: next to it shaders may be writing the copy.
+            if let Some((first, known)) = run {
+                runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
             }
         }
-        // Cut to the range: next to it shaders may be writing the copy.
-        if let Some((first, known)) = run {
-            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
-        }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
+        let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             copied.ranged[0] = (from, to, now);
@@ -4689,7 +4757,15 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        if whole {
+            let n = self.copy(from, to);
+            SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+            SEND[3].fetch_add(1, Ordering::Relaxed);
+            return n;
+        }
         let start = self.start as usize;
+        let mut all_card_runs: Vec<(usize, usize)> = Vec::new();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -4704,16 +4780,12 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let mut runs = if whole {
-                    vec![(0, n)]
-                } else {
-                    word_runs(at, title, held)
-                };
+                let mut runs = word_runs(at, title, held);
                 // On dense pages (many scattered changed dwords in one 4 KiB
                 // page with no undeclared shader writes), merge tiny <= 64-byte
                 // unchanged gaps so they upload as a few contiguous copy runs
                 // instead of hundreds of 8-byte scatter pairs.
-                if !whole && !changes_only && runs.len() >= 16 {
+                if !changes_only && runs.len() >= 16 {
                     const COALESCE_GAP: usize = 64;
                     let mut write = 0usize;
                     for read in 0..runs.len() {
@@ -4732,8 +4804,8 @@ impl Shadow {
                     for &(a, len) in &runs {
                         held[a..a + len].copy_from_slice(&title[a..a + len]);
                         self.changed(at - start + a, at - start + a + len);
+                        all_card_runs.push((at - start + a, at - start + a + len));
                     }
-                    self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
@@ -4748,6 +4820,9 @@ impl Shadow {
                 at += n;
             }
         });
+        if !all_card_runs.is_empty() {
+            self.card_changed_runs(all_card_runs.into_iter());
+        }
         to - from
     }
 

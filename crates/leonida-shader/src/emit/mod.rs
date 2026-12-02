@@ -822,6 +822,26 @@ fn emit_once(
                         return again.map(|(shader, _)| shader);
                     }
                 }
+                // Multi-wave console wave64 compute shaders (`threads = [64*k, 1, 1]`,
+                // k >= 2) that still need full-wave semantics: run two guest lanes per
+                // host wave32 lane on the unmodified IR so every guest wave fits in one
+                // host wave without cross-wave LDS meetings or spin-loops.
+                if lower::dual_lane::enabled()
+                    && matches!(
+                        native.io,
+                        crate::native::StageIo::Cs(cs)
+                            if cs.threads[0] >= 128
+                                && cs.threads[0].is_multiple_of(64)
+                                && cs.threads[1] == 1
+                                && cs.threads[2] == 1
+                    )
+                {
+                    let dual = lower::dual_lane::with_dual_lane(|| emit_program_plain(c, native, p, st, io, res));
+                    report("dual-lane wave64", &dual);
+                    if done(&dual) {
+                        return dual.map(|(shader, _)| shader);
+                    }
+                }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.

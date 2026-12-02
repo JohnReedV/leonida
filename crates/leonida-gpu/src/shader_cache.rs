@@ -44,6 +44,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// had cached with the switch unset.
 const KEYED: &[&str] = &[
     // the form of a wave64 program
+    "LEONIDA_DUAL_LANE_WAVE64",
     "LEONIDA_WAVE_WIDE",
     "LEONIDA_WAVE_DEEP_SKIPS",
     "LEONIDA_WAVE_OWN_BITS",

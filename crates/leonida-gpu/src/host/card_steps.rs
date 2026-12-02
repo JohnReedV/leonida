@@ -702,35 +702,262 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+/// Whether eligible card-step reads are batched into a single compute gather
+/// dispatch per unique source buffer instead of thousands of individual
+/// `CopyBufferRegion` calls (`LEONIDA_CARD_STEPS_BATCH=0` falls back to
+/// `CopyBufferRegion`).
+fn batch_gather_on() -> bool {
+    crate::toggled!("LEONIDA_CARD_STEPS_BATCH")
+}
+
+/// Minimum number of aligned reads from one source buffer before dispatching
+/// the compute gather shader instead of individual `CopyBufferRegion` calls.
+const GATHER_MIN_OPS: usize = 8;
+
+/// One gather-copy work item uploaded to the GPU: `(src_off, dst_off, dwords, 0)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GatherOp {
+    src_off: u32,
+    dst_off: u32,
+    dwords: u32,
+    _pad: u32,
+}
+
+const GATHER_COPY: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Args : register(b0) { uint base_op; uint end_op; };
+ByteAddressBuffer ops : register(t0);
+ByteAddressBuffer src : register(t1);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupThreadID) {
+    uint idx = base_op + gid.x;
+    if (idx >= end_op) return;
+    uint4 op = ops.Load4(idx * 16u);
+    uint src_off = op.x;
+    uint dst_off = op.y;
+    uint dwords = op.z;
+    if (((src_off | dst_off) & 15u) == 0u) {
+        uint quads = dwords >> 2;
+        for (uint q = tid; q < quads; q += 32u) {
+            uint off = q << 4;
+            dst.Store4(dst_off + off, src.Load4(src_off + off));
+        }
+        uint tail_base = quads << 2;
+        uint tail = dwords - tail_base;
+        if (tid < tail) {
+            uint off = (tail_base + tid) << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
+    } else {
+        for (uint i = tid; i < dwords; i += 32u) {
+            uint off = i << 2;
+            dst.Store(dst_off + off, src.Load(src_off + off));
+        }
+    }
+}
+"#;
+
+struct GatherPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+fn gather_pass(host: &Host) -> Option<&'static GatherPass> {
+    static PASS: OnceLock<Option<GatherPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(GATHER_COPY, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        // SAFETY: the compiled bytecode lives through root signature and PSO creation.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            name(&pso, || "leonida: card steps batched gather copy".into());
+            Some(GatherPass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+/// Whether one read `(src_off, dst_off, len)` can run through [`GATHER_COPY`].
+#[inline]
+fn gather_eligible(offset: u64, at: u64, len: u64) -> bool {
+    len > 0
+        && (offset & 3) == 0
+        && (at & 3) == 0
+        && (len & 3) == 0
+        && offset.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+        && at.checked_add(len).is_some_and(|e| e <= u64::from(u32::MAX))
+}
+
+/// Partition reads by source buffer ID into compute-batched groups and
+/// `CopyBufferRegion` fallback indices. Every unique source buffer goes to
+/// exactly one path so resource state transitions never conflict.
+fn partition_gather_reads(reads: &[(usize, u64, u64, u64)], allow_batch: bool) -> (Vec<(usize, Vec<GatherOp>)>, Vec<usize>) {
+    if !allow_batch || reads.len() < GATHER_MIN_OPS {
+        return (Vec::new(), (0..reads.len()).collect());
+    }
+    let mut order: Vec<usize> = Vec::new();
+    let mut by_src: HashMap<usize, (bool, Vec<usize>)> = HashMap::default();
+    for (idx, &(src_id, offset, at, len)) in reads.iter().enumerate() {
+        let entry = by_src.entry(src_id).or_insert_with(|| {
+            order.push(src_id);
+            (true, Vec::new())
+        });
+        if !gather_eligible(offset, at, len) {
+            entry.0 = false;
+        }
+        entry.1.push(idx);
+    }
+    let mut batches = Vec::new();
+    let mut fallback = Vec::new();
+    for src_id in order {
+        let (all_ok, indices) = by_src.remove(&src_id).unwrap();
+        if all_ok && indices.len() >= GATHER_MIN_OPS {
+            let ops = indices
+                .into_iter()
+                .map(|i| {
+                    let (_, offset, at, len) = reads[i];
+                    GatherOp {
+                        src_off: offset as u32,
+                        dst_off: at as u32,
+                        dwords: (len >> 2) as u32,
+                        _pad: 0,
+                    }
+                })
+                .collect();
+            batches.push((src_id, ops));
+        } else {
+            fallback.extend(indices);
+        }
+    }
+    (batches, fallback)
+}
+
+/// Writes `ops` sequentially into write-combined upload memory via a 4 KiB
+/// cacheable stack staging buffer so BAR1 receives full 64-byte bursts.
+///
+/// # Safety
+/// `dst` must point to at least `ops.len()` writable `GatherOp` slots.
+unsafe fn write_gather_ops(mut dst: *mut GatherOp, ops: &[GatherOp]) {
+    const BATCH: usize = 256;
+    let mut stage = [GatherOp {
+        src_off: 0,
+        dst_off: 0,
+        dwords: 0,
+        _pad: 0,
+    }; BATCH];
+    for chunk in ops.chunks(BATCH) {
+        stage[..chunk.len()].copy_from_slice(chunk);
+        // SAFETY: caller guarantees `dst` has room for `ops.len()` elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, chunk.len());
+            dst = dst.add(chunk.len());
+        }
+    }
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
 /// `between`, bytes). `between` is left readable as constants (and must be
 /// so, unless this is the `first` level), the others in the common state,
 /// as the submission's lists expect them.
+#[allow(clippy::too_many_arguments)]
 fn record(
+    host: &Host,
     first: bool,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
+    table: Option<(&ID3D12Resource, usize, u64)>,
+    table_cursor: &mut usize,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    let mut sources: Vec<&ID3D12Resource> = Vec::new();
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
-    for (all, out) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !out.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                out.push(buffer);
-            }
+    for &(buffer, ..) in writes {
+        if !dests.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            dests.push(buffer);
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
-    barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
+
+    let pass = batch_gather_on().then(|| gather_pass(host)).flatten();
+    let allow_batch = pass.is_some()
+        && table.is_some_and(|(_, _, cap)| {
+            (*table_cursor + reads.len()) as u64 * size_of::<GatherOp>() as u64 <= cap
+        });
+    let key_reads: Vec<(usize, u64, u64, u64)> = reads
+        .iter()
+        .map(|&(b, off, at, len)| (b.as_raw() as usize, off, at, len))
+        .collect();
+    let (batches, fallback_idx) = partition_gather_reads(&key_reads, allow_batch);
+
+    // Map raw resource pointers back to `&ID3D12Resource` for batched sources.
+    let mut batch_sources: Vec<(&ID3D12Resource, u32, u32)> = Vec::with_capacity(batches.len());
+    if let Some((_, data, _)) = table {
+        for (src_id, ops) in batches {
+            let Some(&(src_buf, ..)) = reads.iter().find(|&&(b, ..)| b.as_raw() as usize == src_id) else {
+                continue;
+            };
+            let start = *table_cursor;
+            // SAFETY: `allow_batch` verified `table_cursor + reads.len()` fits in `cap`.
+            unsafe {
+                let dst_ptr = (data as *mut GatherOp).add(start);
+                write_gather_ops(dst_ptr, &ops);
+            }
+            *table_cursor += ops.len();
+            batch_sources.push((src_buf, start as u32, ops.len() as u32));
+        }
+    }
+
+    let mut fallback_sources: Vec<&ID3D12Resource> = Vec::new();
+    for &i in &fallback_idx {
+        let buffer = reads[i].0;
+        if !fallback_sources.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            fallback_sources.push(buffer);
+        }
+    }
+
+    let has_fallback = !fallback_idx.is_empty();
+    let has_batch = !batch_sources.is_empty();
+
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    if has_batch {
+        barriers.push(transition(between, uav, constants));
+    } else if has_fallback {
+        barriers.push(transition(between, dest, constants));
+    } else if first {
+        barriers.push(transition(between, common, constants));
+    }
+    barriers.extend(
+        batch_sources
+            .iter()
+            .map(|&(b, ..)| transition(b, srv, if both(b) { dest } else { common })),
+    );
+    barriers.extend(
+        fallback_sources
+            .iter()
+            .map(|b| transition(b, source, if both(b) { dest } else { common })),
+    );
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
+
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
@@ -746,13 +973,45 @@ fn record(
                     }),
                 },
             }]);
-        } else {
-            list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
-        for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+        if has_fallback {
+            if !first {
+                list.ResourceBarrier(&[transition(between, constants, dest)]);
+            }
+            for &i in &fallback_idx {
+                let (buffer, offset, at, len) = reads[i];
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
         }
-        list.ResourceBarrier(&barriers);
+        if has_batch
+            && let (Some(pass), Some((table_buf, _, _))) = (pass, table)
+        {
+            if has_fallback {
+                list.ResourceBarrier(&[transition(between, dest, uav)]);
+            } else if !first {
+                list.ResourceBarrier(&[transition(between, constants, uav)]);
+            }
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(1, table_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, between.GetGPUVirtualAddress());
+            const MAX_GROUPS: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+            for &(src_buf, start, count) in &batch_sources {
+                list.SetComputeRootShaderResourceView(2, src_buf.GetGPUVirtualAddress());
+                let mut done_ops = 0u32;
+                while done_ops < count {
+                    let n = (count - done_ops).min(MAX_GROUPS);
+                    let base = start + done_ops;
+                    let constants_vals = [base, base + n];
+                    list.SetComputeRoot32BitConstants(0, 2, constants_vals.as_ptr().cast(), 0);
+                    list.Dispatch(n, 1, 1);
+                    done_ops += n;
+                }
+            }
+        }
+        if !barriers.is_empty() {
+            list.ResourceBarrier(&barriers);
+        }
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -762,10 +1021,29 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, its intermediate buffer ([`BETWEEN`]
+/// bytes), and its upload table for batched gather-copy descriptors.
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    table: Option<(ID3D12Resource, usize, u64)>,
+}
+
+impl Own {
+    fn ensure_table(&mut self, host: &Host, ops: usize) {
+        if !batch_gather_on() || ops < GATHER_MIN_OPS {
+            return;
+        }
+        let need = (ops as u64).saturating_mul(size_of::<GatherOp>() as u64);
+        if self.table.as_ref().is_some_and(|t| t.2 >= need) {
+            return;
+        }
+        let cap = need.max(64 << 10).next_power_of_two();
+        if let Some((buf, data)) = host.upload_buffer(cap) {
+            name(&buf, || "card steps gather copy table".into());
+            self.table = Some((buf, data as usize, cap));
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -978,9 +1256,10 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
+        own.ensure_table(self, ops.len());
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
@@ -1009,6 +1288,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (LEONIDA_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let mut table_cursor = 0usize;
+        let table = own.table.as_ref().map(|(b, d, c)| (b, *d, *c));
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
@@ -1025,7 +1306,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(self, level == 0, &own.list.list, &own.between, table, &mut table_cursor, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -1087,7 +1368,11 @@ impl Host {
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own {
+            list,
+            between,
+            table: None,
+        })
     }
 }
 
@@ -1658,5 +1943,69 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn gather_eligibility_and_partitioning_keep_sources_disjoint() {
+        assert!(gather_eligible(0, 0, 4));
+        assert!(gather_eligible(16, 256, 0x1e0));
+        assert!(!gather_eligible(0, 0, 0));
+        assert!(!gather_eligible(1, 0, 4));
+        assert!(!gather_eligible(0, 2, 4));
+        assert!(!gather_eligible(0, 0, 6));
+        assert!(!gather_eligible(u64::from(u32::MAX) - 4, 0, 8));
+
+        let mut reads = Vec::new();
+        // Source 1: 10 aligned reads -> batched.
+        for i in 0..10u64 {
+            reads.push((1usize, i * 0x1e0, i * 0x200, 0x1e0));
+        }
+        // Source 2: 8 reads, one unaligned -> entire source falls back.
+        for i in 0..7u64 {
+            reads.push((2usize, i * 16, 0x10000 + i * 256, 16));
+        }
+        reads.push((2usize, 3, 0x20000, 16));
+        // Source 3: 4 aligned reads (< GATHER_MIN_OPS) -> falls back.
+        for i in 0..4u64 {
+            reads.push((3usize, i * 32, 0x30000 + i * 256, 32));
+        }
+        let (batches, fallback) = partition_gather_reads(&reads, true);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0, 1usize);
+        assert_eq!(batches[0].1.len(), 10);
+        assert_eq!(batches[0].1[2], GatherOp { src_off: 0x3c0, dst_off: 0x400, dwords: 0x78, _pad: 0 });
+        assert_eq!(fallback.len(), 12);
+        // No source appears in both batches and fallback.
+        for &idx in &fallback {
+            assert_ne!(reads[idx].0, 1usize);
+        }
+        // Disabled -> everything falls back.
+        let (batches_off, fallback_off) = partition_gather_reads(&reads, false);
+        assert!(batches_off.is_empty());
+        assert_eq!(fallback_off.len(), reads.len());
+    }
+
+    #[test]
+    fn write_gather_ops_copies_large_batches_in_order() {
+        let ops: Vec<GatherOp> = (0..600u32)
+            .map(|i| GatherOp {
+                src_off: i * 16,
+                dst_off: i * 256,
+                dwords: (i % 64) + 1,
+                _pad: 0,
+            })
+            .collect();
+        let mut out = vec![
+            GatherOp {
+                src_off: 0,
+                dst_off: 0,
+                dwords: 0,
+                _pad: 0,
+            };
+            ops.len()
+        ];
+        // SAFETY: `out` has `ops.len()` writable elements.
+        unsafe { write_gather_ops(out.as_mut_ptr(), &ops) };
+        assert_eq!(out, ops);
     }
 }

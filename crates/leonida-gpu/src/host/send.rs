@@ -74,15 +74,89 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Batched compute copy for aligned runs (`> SHORT` bytes), splitting large
+/// runs into 16 KiB chunks so one dispatch per shadow replaces hundreds of
+/// `CopyBufferRegion` calls and avoids `COPY_DEST -> UAV` barriers.
+const COPY_RUNS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint ops_at; uint count; };
+ByteAddressBuffer stage : register(t0);
+RWByteAddressBuffer card : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (gid.x >= count) return;
+    uint4 op = stage.Load4(ops_at + gid.x * 16u);
+    uint src_off = op.x;
+    uint dst_off = op.y;
+    uint dwords = op.z;
+    if (((src_off | dst_off) & 15u) == 0u) {
+        uint quads = dwords >> 2;
+        uint q = tid;
+        [loop]
+        for (; q + 192u < quads; q += 256u) {
+            uint off = q << 4;
+            uint4 v0 = stage.Load4(src_off + off);
+            uint4 v1 = stage.Load4(src_off + off + 1024u);
+            uint4 v2 = stage.Load4(src_off + off + 2048u);
+            uint4 v3 = stage.Load4(src_off + off + 3072u);
+            card.Store4(dst_off + off, v0);
+            card.Store4(dst_off + off + 1024u, v1);
+            card.Store4(dst_off + off + 2048u, v2);
+            card.Store4(dst_off + off + 3072u, v3);
+        }
+        [loop]
+        for (; q < quads; q += 64u) {
+            uint off = q << 4;
+            card.Store4(dst_off + off, stage.Load4(src_off + off));
+        }
+        uint tail_base = quads << 2;
+        uint tail = dwords - tail_base;
+        if (tid < tail) {
+            uint off = (tail_base + tid) << 2;
+            card.Store(dst_off + off, stage.Load(src_off + off));
+        }
+    } else {
+        for (uint i = tid; i < dwords; i += 64u) {
+            uint off = i << 2;
+            card.Store(dst_off + off, stage.Load(src_off + off));
+        }
+    }
+}
+"#;
+
+/// Whether aligned `> SHORT` runs in `send::Own::record` are dispatched through
+/// [`COPY_RUNS`] instead of individual `CopyBufferRegion` calls
+/// (`LEONIDA_SEND_BATCH=0` falls back to `CopyBufferRegion`).
+fn batch_runs_on() -> bool {
+    crate::toggled!("LEONIDA_SEND_BATCH")
+}
+
+/// Chunk size (in bytes) per [`COPY_RUNS`] workgroup so large uploads fan out
+/// across SMs while small runs each take one 64-thread workgroup.
+const COPY_RUN_CHUNK: usize = 16384;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunOp {
+    src_off: u32,
+    dst_off: u32,
+    dwords: u32,
+    _pad: u32,
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    copy_root: ID3D12RootSignature,
+    copy_pso: ID3D12PipelineState,
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let code = compile(SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        let copy_code = compile(COPY_RUNS, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -99,7 +173,25 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                 })
                 .ok()?;
             name(&pso, || "leonida: changed words sent to the card".into());
-            Some(Pass { root, pso })
+            let copy_root: ID3D12RootSignature = host.device.CreateRootSignature(0, &copy_code).ok()?;
+            let copy_pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&copy_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: copy_code.as_ptr().cast(),
+                        BytecodeLength: copy_code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            name(&copy_pso, || "leonida: batched runs sent to the card".into());
+            Some(Pass {
+                root,
+                pso,
+                copy_root,
+                copy_pso,
+            })
         }
     })
     .as_ref()
@@ -286,10 +378,12 @@ pub(super) fn give_back(memory: Memory) {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// One copy's sends: ranges copied (offset in the copy, in the memory,
-/// bytes), and its pairs (where in the memory, how many).
+/// One copy's sends: fallback `CopyBufferRegion` ranges (offset in the copy,
+/// in the memory, bytes), compute-batched `RunOp`s (byte offset of ops table in
+/// `memory`, op count), and its scatter pairs (where in the memory, word count).
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
+    run_ops: (u64, u32),
     pairs: (u64, u32),
 }
 
@@ -309,31 +403,96 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let batch_runs = batch_runs_on();
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    let mut all_run_ops: Vec<RunOp> = Vec::new();
+    let mut copy_op_ranges: Vec<(usize, usize)> = Vec::with_capacity(dirty.len());
+    let mut run_payloads: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
-        let mut runs = Vec::new();
+        let mut fallback_runs = Vec::new();
+        let mut payloads = Vec::new();
+        let ops_start = all_run_ops.len();
         let mut words = 0usize;
         for &(a, b) in ranges {
+            let n = b - a;
             if short(&(a, b)) {
-                words += (b - a) / 4;
+                words += n / 4;
             } else {
-                runs.push((a, at, b - a));
-                at += ((b - a) as u64).next_multiple_of(16);
+                let src_at = at;
+                at += (n as u64).next_multiple_of(16);
+                payloads.push((a, src_at, n));
+                let can_batch = batch_runs
+                    && (a & 3) == 0
+                    && (n & 3) == 0
+                    && a.checked_add(n).is_some_and(|e| e <= u32::MAX as usize)
+                    && src_at.checked_add(n as u64).is_some_and(|e| e <= u64::from(u32::MAX));
+                if can_batch {
+                    let mut done = 0usize;
+                    while done < n {
+                        let chunk = (n - done).min(COPY_RUN_CHUNK);
+                        all_run_ops.push(RunOp {
+                            src_off: (src_at as usize + done) as u32,
+                            dst_off: (a + done) as u32,
+                            dwords: (chunk / 4) as u32,
+                            _pad: 0,
+                        });
+                        done += chunk;
+                    }
+                } else {
+                    fallback_runs.push((a, src_at, n));
+                }
             }
         }
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copy_op_ranges.push((ops_start, all_run_ops.len() - ops_start));
+        run_payloads.push(payloads);
+        copies.push(Copy {
+            runs: fallback_runs,
+            run_ops: (0, 0),
+            pairs: (at, words as u32),
+        });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
+    let ops_bytes = (all_run_ops.len() as u64) * (size_of::<RunOp>() as u64);
+    let ops_base = at;
+    let use_run_ops = !all_run_ops.is_empty() && ops_base.checked_add(ops_bytes).is_some_and(|e| e <= u64::from(u32::MAX));
+    if use_run_ops {
+        at += ops_bytes.next_multiple_of(16);
+        for (copy, &(start_idx, count)) in copies.iter_mut().zip(&copy_op_ranges) {
+            if count > 0 {
+                copy.run_ops = (ops_base + (start_idx as u64) * 16, count as u32);
+            }
+        }
+    } else if !all_run_ops.is_empty() {
+        // Staging exceeded 4 GiB: fall back to CopyBufferRegion for every run.
+        for (copy, payloads) in copies.iter_mut().zip(&run_payloads) {
+            copy.runs = payloads.clone();
+            copy.run_ops = (0, 0);
+        }
+    }
     let memory = memory(host, at)?;
+    if use_run_ops {
+        // Flush RunOps in 4 KiB cacheable stack chunks for full WC bursts.
+        const BATCH: usize = 256;
+        let mut stage = [RunOp { src_off: 0, dst_off: 0, dwords: 0, _pad: 0 }; BATCH];
+        let mut dst = (memory.data + ops_base as usize) as *mut RunOp;
+        for chunk in all_run_ops.chunks(BATCH) {
+            stage[..chunk.len()].copy_from_slice(chunk);
+            // SAFETY: inside `memory`, reserved at `ops_base..ops_base + ops_bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, chunk.len());
+                dst = dst.add(chunk.len());
+            }
+        }
+    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for (((shadow, ranges), copy), payloads) in dirty.iter().zip(&copies).zip(&run_payloads) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(payloads.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         if copy.pairs.1 == 0 {
             continue;
         }
@@ -415,8 +574,9 @@ impl Own {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
+            let has_compute = copy.run_ops.1 > 0 || copy.pairs.1 > 0;
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if has_compute {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -425,7 +585,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || has_compute)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -435,23 +595,42 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
-            {
-                list.SetComputeRootSignature(&pass.root);
-                list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
-                    const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(256), 1, 1);
-                        done += n;
+            if let Some(pass) = pass(host) {
+                let stage_gpu = self.memory.buffer.GetGPUVirtualAddress();
+                if self.copies.iter().any(|c| c.run_ops.1 > 0) {
+                    list.SetComputeRootSignature(&pass.copy_root);
+                    list.SetPipelineState(&pass.copy_pso);
+                    list.SetComputeRootShaderResourceView(1, stage_gpu);
+                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.run_ops.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (ops_at, total) = copy.run_ops;
+                        let mut done = 0u32;
+                        while done < total {
+                            let n = (total - done).min(MOST);
+                            let constants = [ops_at as u32 + done * 16, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n, 1, 1);
+                            done += n;
+                        }
+                    }
+                }
+                if self.copies.iter().any(|c| c.pairs.1 > 0) {
+                    list.SetComputeRootSignature(&pass.root);
+                    list.SetPipelineState(&pass.pso);
+                    list.SetComputeRootShaderResourceView(1, stage_gpu);
+                    for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                        list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                        const MOST: u32 = 256 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+                        let (at, words) = copy.pairs;
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(256), 1, 1);
+                            done += n;
+                        }
                     }
                 }
             }

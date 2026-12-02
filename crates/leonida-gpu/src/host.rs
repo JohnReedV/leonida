@@ -2017,126 +2017,12 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
-/// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, one group per 64 KiB piece (cut at multiples of
-/// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
-/// gets a dword per piece, odd where a byte differs. The offsets are widened
-/// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
-/// byte just outside the range costs a fetch that finds nothing.
-///
-/// A piece's 64 threads walk it side by side, each every 64th 16 bytes, and
-/// one of them hashes their 64 hashes: 64 steps after one another. One thread
-/// walked the piece before, 4,096 steps; the passes took 24.8 ms of a frame's
-/// 82 on the card (capture replay1, 405 of them), most of it waiting for
-/// those steps.
-pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
-cbuffer Span : register(b0) {
-    uint first;    // the first piece
-    uint skew;     // where the copy starts in its piece 0
-    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
-    uint pieces;
-    uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
-};
-ByteAddressBuffer now : register(t0);
-// 16 bytes per piece of the copy: the hash of its bytes when they were
-// last sent up (or hashed whole, the first time).
-RWByteAddressBuffer hashes : register(u0);
-RWByteAddressBuffer differs : register(u1);
-groupshared uint4 parts[64];
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
-    uint piece = first + id.x;
-    uint lo = piece * 65536u;
-    lo = lo > skew ? lo - skew : 0u;
-    uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
-    uint at = lo + thread * 16u;
-    // Eight loads at once: one after the other, each waits for memory.
-    [loop]
-    for (; at + 7168u < hi; at += 8192u) {
-        uint4 v0 = now.Load4(at + 0u);
-        uint4 v1 = now.Load4(at + 1024u);
-        uint4 v2 = now.Load4(at + 2048u);
-        uint4 v3 = now.Load4(at + 3072u);
-        uint4 v4 = now.Load4(at + 4096u);
-        uint4 v5 = now.Load4(at + 5120u);
-        uint4 v6 = now.Load4(at + 6144u);
-        uint4 v7 = now.Load4(at + 7168u);
-        h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v4) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v5) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v6) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-        h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    [loop]
-    for (; at < hi; at += 1024u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    parts[thread] = h;
-    GroupMemoryBarrierWithGroupSync();
-    if (thread != 0u) return;
-    h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    if (compare != 0u) {
-        // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
-        // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
-    } else {
-        hashes.Store4(piece * 16u, h);
-    }
-}
-"#;
+pub(crate) use card_compare::CARD_COMPARE;
 
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
     torn::hash(bytes)
-}
-
-/// One pass of [`CARD_COMPARE`] over a span's pieces, into `differs` from
-/// dword `at` on (`mode` as the shader's `compare`): a group per piece, in
-/// parts a dispatch can hold.
-///
-/// # Safety
-/// The list is open with the compare's root signature, pipeline and buffers
-/// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
-    const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    let mut done = 0;
-    while done < span.pieces {
-        let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
-        // SAFETY: the caller's.
-        unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            list.Dispatch(n, 1, 1);
-        }
-        done += n;
-    }
 }
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
@@ -2221,6 +2107,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With [`card_compare`]: piece-list upload tables for batched rehash/check.
+    compare_tables: Vec<card_compare::Table>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3777,6 +3665,7 @@ mod budget;
 use budget::Budget;
 mod buffer_states;
 pub(crate) use buffer_states::{BUFFER_COPY_DEST, BUFFER_READ, BUFFER_WRITE, BufferStates};
+mod card_compare;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
@@ -4427,6 +4316,7 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         let mut sync_cmd: Option<ID3D12CommandList> = None;
+        let mut compare_tables: Vec<card_compare::Table> = Vec::new();
         if !dirty.is_empty() {
             let sync = {
                 let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4442,7 +4332,7 @@ impl Host {
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
+                (|| -> windows::core::Result<(ID3D12CommandList, Option<card_compare::Table>)> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
@@ -4487,55 +4377,25 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&pipe.root);
-                    list.SetPipelineState(&pipe.pso);
-                    list.SetComputeRootUnorderedAccessView(3, pipe.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
-                        }
-                    }
+                    let joins = rehash_runs() || own.is_some();
+                    let table = card_compare::record_rehash(self, list, pipe, &dirty, &whole, joins);
                     list.Close()?;
                     let cmd: ID3D12CommandList = list.cast()?;
                     if !defer_sync {
                         self.queue.ExecuteCommandLists(&[Some(cmd.clone())]);
                     }
-                    Ok(cmd)
+                    Ok((cmd, table))
                 })()
             };
             match recorded {
-                Ok(cmd) if defer_sync => sync_cmd = Some(cmd),
-                Ok(_) => {}
+                Ok((cmd, table)) => {
+                    if let Some(t) = table {
+                        compare_tables.push(t);
+                    }
+                    if defer_sync {
+                        sync_cmd = Some(cmd);
+                    }
+                }
                 Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
             used.push((false, sync));
@@ -4550,6 +4410,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            compare_tables,
         };
         // Prepare the declared and looked spans before taking `CARD_WORK` so
         // the lock is held only to reserve compare slots and pop `check`.
@@ -4618,7 +4479,7 @@ impl Host {
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
+                (|| -> windows::core::Result<(ID3D12CommandList, Option<card_compare::Table>)> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
@@ -4631,26 +4492,18 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(&pipe.root);
-                    list.SetPipelineState(&pipe.pso);
-                    list.SetComputeRootUnorderedAccessView(3, pipe.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
+                    let table = card_compare::record_check(self, list, pipe, &plan.ranges, flown);
                     list.Close()?;
-                    list.cast()
+                    Ok((list.cast()?, table))
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok((list, table)) => {
+                    if let Some(t) = table {
+                        plan.compare_tables.push(t);
+                    }
+                    plan.check = Some(list);
+                }
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
@@ -4683,6 +4536,7 @@ impl Host {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
+        card_compare::give_back(plan.compare_tables);
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
@@ -8678,7 +8532,20 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let mut keep = [false; FEW];
+            for (chunk_idx, slice) in spans.chunks(32).enumerate() {
+                let skip = Self::probe_skip(slice);
+                let base = chunk_idx * 32;
+                for k in 0..slice.len() {
+                    keep[base + k] = !skip[k];
+                }
+            }
+            let mut idx = 0usize;
+            spans.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1 && !crate::watch::kept();
@@ -8832,24 +8699,33 @@ impl Batch {
             *slot = p;
         }
         let mut skip = [false; 32];
+        let mut need_slow = [false; 32];
+        for (k, &p) in probes[..slice.len()].iter().enumerate() {
+            match p {
+                crate::shadow::RefreshProbe::Skip => skip[k] = true,
+                crate::shadow::RefreshProbe::Slow => need_slow[k] = true,
+                crate::shadow::RefreshProbe::Dirty | crate::shadow::RefreshProbe::Ranged { .. } => {}
+            }
+        }
         if any_ranged {
             crate::watch::with_journal(|jv| {
                 for (k, &p) in probes[..slice.len()].iter().enumerate() {
-                    if let crate::shadow::RefreshProbe::Ranged { from, to, since } = p
-                        && jv.unchanged_ranged(from, to, since)
-                    {
-                        skip[k] = true;
-                        #[cfg(feature = "diagnostics")]
-                        crate::shadow::Shadow::count_unchanged(from, to);
+                    if let crate::shadow::RefreshProbe::Ranged { from, to, since } = p {
+                        match jv.probe_ranged(from, to, since) {
+                            crate::watch::RangedProbe::Unchanged => {
+                                skip[k] = true;
+                                #[cfg(feature = "diagnostics")]
+                                crate::shadow::Shadow::count_unchanged(from, to);
+                            }
+                            crate::watch::RangedProbe::Written => need_slow[k] = true,
+                            crate::watch::RangedProbe::NotCovered => {}
+                        }
                     }
                 }
             });
         }
         for (k, (shadow, from, to)) in slice.iter().enumerate() {
-            if !skip[k]
-                && (matches!(probes[k], crate::shadow::RefreshProbe::Skip)
-                    || shadow.nothing_new(*from, *to - *from))
-            {
+            if need_slow[k] && shadow.nothing_new(*from, *to - *from) {
                 skip[k] = true;
             }
         }

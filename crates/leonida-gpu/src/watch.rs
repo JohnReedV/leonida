@@ -875,25 +875,43 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Outcome of probing a whole-range watermark `[start, end)` against the
+/// write-watch journal under a shared [`JournalView`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RangedProbe {
+    /// Range is covered and has no writes newer than `ranged`.
+    Unchanged,
+    /// Range is covered, but at least one page was written after `ranged`
+    /// (per-page watermarks may still cover it).
+    Written,
+    /// Range is neither published nor covered by an ahead asking, so a
+    /// per-page journal check cannot skip it either.
+    NotCovered,
+}
+
 /// Read-only handle to the write-watch journal held across a batch of
-/// lock-free [`JournalView::unchanged_ranged`] checks (so many spans share one
+/// lock-free [`JournalView::probe_ranged`] checks (so many spans share one
 /// `JOURNAL` read lock without ever nesting a shadow lock inside it).
 pub(crate) struct JournalView<'a>(std::sync::RwLockReadGuard<'a, Journal>);
 
 impl JournalView<'_> {
-    /// Whether `[start, end)` is known unchanged since whole-range asking
-    /// `ranged` (`ranged != 0`), without acquiring any shadow lock.
-    pub(crate) fn unchanged_ranged(&self, start: usize, end: usize, ranged: u64) -> bool {
-        if ranged == 0 {
-            return false;
-        }
+    /// Classifies `[start, end)` against whole-range asking `ranged`
+    /// (`ranged != 0`), without acquiring any shadow lock.
+    pub(crate) fn probe_ranged(&self, start: usize, end: usize, ranged: u64) -> RangedProbe {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         let known = published(start, end);
         #[cfg(feature = "diagnostics")]
         if known {
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
         }
-        (known || self.0.ahead_covers(first, last)) && self.0.range_unchanged_since(first, last, ranged)
+        if !known && !self.0.ahead_covers(first, last) {
+            return RangedProbe::NotCovered;
+        }
+        if ranged != 0 && self.0.range_unchanged_since(first, last, ranged) {
+            RangedProbe::Unchanged
+        } else {
+            RangedProbe::Written
+        }
     }
 }
 
@@ -2308,23 +2326,21 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    let mut runs_to_protect: Vec<(usize, usize)> = Vec::new();
+    let mut alias_checks: Vec<usize> = Vec::new();
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to);
+            runs_to_protect.push((from, to));
             run = None;
-            // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
         // is (`OPENING`).
         if unsettled(block, block + 1) {
-            if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+            if let Some(span) = run.take() {
+                runs_to_protect.push(span);
             }
             continue;
         }
@@ -2336,23 +2352,23 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // Read-only by way of another view of its page, or not clean
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
-            if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to);
+            if let Some(span) = run.take() {
+                runs_to_protect.push(span);
             }
-            if g.clean.contains(block) {
-                continue;
-            }
-            if cover(&mut g, block, block + 1) {
-                g.clean.insert(block);
+            if !g.clean.contains(block) {
+                alias_checks.push(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to);
+        } else if let Some(span) = run.take() {
+            runs_to_protect.push(span);
         }
     }
-    if let Some((from, to)) = run {
-        protect(&mut g, from, to);
+    if let Some(span) = run {
+        runs_to_protect.push(span);
+    }
+    if !runs_to_protect.is_empty() || !alias_checks.is_empty() {
+        protect_batch(&mut g, &runs_to_protect, &alias_checks);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
@@ -2404,19 +2420,6 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
-/// Makes blocks `[from, to)` read-only and notes them guarded and clean;
-/// block by block if they span views, leaving out any that fail, and
-/// noting those not committed (unmapped) absent. The same physical pages
-/// at every other view of them are made read-only too: a write through
-/// one of those is this memory written, and only a fault can say so.
-/// `LEONIDA_VIEW_GUARD=0` leaves the other views as they are, as before.
-fn protect(g: &mut Guards, from: usize, to: usize) {
-    #[cfg(feature = "diagnostics")]
-    crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
-    protect_here(g, from, to);
-    cover(g, from, to);
-}
-
 /// Views of one page past which its views are not guarded together.
 pub(crate) const MANY_VIEWS: usize = 64;
 
@@ -2433,57 +2436,71 @@ fn view_guard() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Of the blocks `[from, to)`, which are read-only by our hand where they
-/// can be: every other view of their pages is made read-only too. Where one
-/// cannot be (the kernel writes through it now, or the runtime is changing
-/// it), a write through it would not be seen: that block is not clean, and
-/// told as written at every asking, until it can. Whether all are covered.
-fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
-    let mut all = true;
+/// Makes blocks in `runs` read-only and covers every alias of both `runs` and
+/// already-protected non-clean `alias_checks` in one coalesced batch so
+/// contiguous alias blocks share a single `VirtualProtect` call without
+/// repeatedly dropping and re-acquiring `GUARDS`.
+fn protect_batch(g: &mut Guards, runs: &[(usize, usize)], alias_checks: &[usize]) {
+    for &(from, to) in runs {
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+        protect_here(g, from, to);
+    }
+    for &block in alias_checks {
+        if g.protected.contains(block) {
+            g.clean.insert(block);
+        }
+    }
     let mut to_protect: Vec<usize> = Vec::new();
     let mut pending: Vec<(usize, usize)> = Vec::new();
-    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
-        let block = page / BLOCK;
-        if !g.protected.contains(block) {
-            continue; // not there, or not ours to guard
+    let rest = rest();
+    let mut collect_range = |g: &mut Guards, from: usize, to: usize| {
+        for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+            let block = page / BLOCK;
+            if !g.protected.contains(block) {
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            g.alias(block);
+            let mut failed = false;
+            for other in others {
+                let alias = other / BLOCK;
+                g.alias(alias);
+                if OPENING.any(alias, alias + 1) {
+                    failed = true;
+                    continue;
+                }
+                if g.protected.contains(alias) {
+                    continue;
+                }
+                if g.left_alone(alias) {
+                    failed = true;
+                    continue;
+                }
+                if soft_block(alias) {
+                    PROTECTED.set(alias);
+                    g.protected.insert(alias);
+                    SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                if g.rests(alias, rest) {
+                    failed = true;
+                    continue;
+                }
+                to_protect.push(alias);
+                pending.push((block, alias));
+            }
+            if failed {
+                g.clean.remove(block);
+            }
         }
-        #[cfg(feature = "diagnostics")]
-        ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        g.alias(block);
-        let mut failed = false;
-        for other in others {
-            let alias = other / BLOCK;
-            g.alias(alias);
-            // (After its `ALIASED` bit: a fault that did not see that one is
-            // seen here.) Being opened: writable, whatever the notes say.
-            if OPENING.any(alias, alias + 1) {
-                failed = true;
-                continue;
-            }
-            if g.protected.contains(alias) {
-                continue;
-            }
-            if g.left_alone(alias) {
-                failed = true;
-                continue;
-            }
-            if soft_block(alias) {
-                PROTECTED.set(alias);
-                g.protected.insert(alias);
-                SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                continue;
-            }
-            if g.rests(alias, rest()) {
-                failed = true;
-                continue;
-            }
-            to_protect.push(alias);
-            pending.push((block, alias));
-        }
-        if failed {
-            all = false;
-            g.clean.remove(block);
-        }
+    };
+    for &(from, to) in runs {
+        collect_range(g, from, to);
+    }
+    for (from, to) in block_runs(alias_checks) {
+        collect_range(g, from, to);
     }
     if !to_protect.is_empty() {
         for (run_from, run_to) in block_runs(&to_protect) {
@@ -2495,12 +2512,10 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         for (block, alias) in pending {
             if !g.protected.contains(alias) {
-                all = false;
                 g.clean.remove(block);
             }
         }
     }
-    all
 }
 
 /// Bulk version of [`protect_alias`] for contiguous alias blocks `[from, to)`:
